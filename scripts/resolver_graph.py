@@ -1,0 +1,401 @@
+"""
+Part-number resolution agent as an explicit LangGraph state machine.
+
+Design principle: the model never decides identity and never produces a
+number. Identity comes from the catalogue standard's reference-number codes,
+executed in SQL. The model is used only where the task is genuinely
+linguistic - reading a free-text request, and weighing recorded attributes
+against what a requester described.
+
+The graph runs with no LLM configured. In that mode the parse and
+disambiguate nodes degrade to deterministic behaviour and the run escalates
+rather than guessing, which is the correct failure mode.
+
+Tools are imported directly rather than called over MCP: the MCP server
+exists for external clients, while the agent and the tools are one process.
+"""
+
+import os                                               # to look for an API key without requiring one
+import re                                               # part number extraction in the no-LLM parse path
+import sys                                              # to put the tool module on the import path
+from typing import TypedDict, Optional                  # typed state is the point of using LangGraph over ad-hoc code
+
+sys.path.insert(0, "scripts")                           # so the MCP server module can be imported as a library
+import mro_mcp_server as tools                          # the read-only tool layer built in session 2
+
+from langgraph.graph import StateGraph, START, END       # the graph primitives
+from langgraph.checkpoint.memory import InMemorySaver    # durable-enough state for development; swap for Sqlite in production
+from langgraph.types import interrupt                    # pauses the run so a person can answer
+
+
+# ---------------------------------------------------------------------------
+# State. Everything the run accumulates, declared up front. This is the
+# difference between a graph and a pile of functions: at any checkpoint the
+# entire run is one inspectable dict.
+# ---------------------------------------------------------------------------
+class ResolveState(TypedDict, total=False):
+    raw_request: str                                    # what the requester actually wrote
+    part_number: Optional[str]                          # the number extracted from it
+    described_attributes: dict                          # any attributes the requester mentioned, for disambiguation
+
+    resolution: dict                                    # the full return from resolve_part_number
+    status: Optional[str]                               # its status field, lifted out for routing
+    candidates: list                                    # items the number could refer to
+
+    chain: list                                         # supersession hops, if any
+    current_niin: Optional[str]                         # the live item at the end of the chain
+    equivalents: list                                   # other stock numbers for the same item
+    stock: dict                                         # simulated inventory for the resolved item
+
+    validation: dict                                    # deterministic checks and their results
+    answer: Optional[str]                               # the composed response
+    escalation_reason: Optional[str]                    # set when the run cannot safely conclude
+
+    trace: list                                         # ordered log of every node and tool call
+    tool_calls: int                                     # counted so cost and latency can be attributed
+    llm_calls: int                                      # counted separately: this is the number the benchmark compares
+
+
+def _log(state: ResolveState, message: str) -> list:    # helper so every node logs in the same shape
+    return state.get("trace", []) + [message]           # returns a new list rather than mutating, keeping state immutable
+
+
+def _get_llm():                                         # lazy loader so the module imports with no provider installed
+    if not os.environ.get("GOOGLE_API_KEY"):            # no key means no model, which is a supported mode
+        return None                                     # callers branch on None rather than catching an exception
+    try:                                                # the provider package is optional
+        from langchain_google_genai import ChatGoogleGenerativeAI       # imported here, not at module level
+        return ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)   # temperature 0: extraction, not writing
+    except ImportError:                                 # key present but package missing
+        return None                                     # degrade rather than crash
+
+
+# ---------------------------------------------------------------------------
+# Node 1: parse. With a model, pull the part number and any attributes out of
+# free text. Without one, fall back to a token heuristic. The heuristic
+# requires a digit, because English words such as "need" and "part" would
+# otherwise win on length alone.
+# ---------------------------------------------------------------------------
+def parse_request(state: ResolveState) -> dict:
+    raw = state["raw_request"]                          # the requester's text
+    llm = _get_llm()                                    # may be None
+
+    if llm is None:                                     # deterministic fallback path
+        tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/]{2,}", raw)      # candidate part-number-shaped tokens
+        tokens = [t for t in tokens if any(c.isdigit() for c in t)]     # a part number contains a digit; prose words do not
+        pn = max(tokens, key=len) if tokens else None   # longest remaining token is the usual heuristic
+        return {"part_number": pn,
+                "described_attributes": {},             # no attribute extraction without a model
+                "trace": _log(state, f"parse_request: regex fallback -> {pn}"),
+                "llm_calls": state.get("llm_calls", 0)} # unchanged, since no model was called
+
+    prompt = (                                          # extraction only; the model is told not to interpret
+        "Extract from this maintenance request: the part number, and any "
+        "technical attributes the requester states (material, size, pressure, "
+        "temperature, media). Reply as JSON with keys 'part_number' and "
+        "'attributes'. If no part number is present, use null. Do not guess "
+        "a part number that is not written in the text.\n\n"
+        f"Request: {raw}"
+    )
+    reply = llm.invoke(prompt).content                  # a single call; no tools are exposed to the model here
+    import json                                         # imported locally since it is only needed on this path
+    try:                                                # model output is untrusted and may not be valid JSON
+        parsed = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])   # slice to the outermost braces before parsing
+        pn = parsed.get("part_number")                  # may legitimately be null
+        attrs = parsed.get("attributes") or {}          # default to empty rather than None
+    except Exception:                                   # malformed output is a parse failure, not a crash
+        pn, attrs = None, {}                            # fall through to escalation downstream
+
+    return {"part_number": pn,
+            "described_attributes": attrs,
+            "trace": _log(state, f"parse_request: llm -> {pn}, {len(attrs)} attributes"),
+            "llm_calls": state.get("llm_calls", 0) + 1} # one model call attributed to this node
+
+
+# ---------------------------------------------------------------------------
+# Node 2: resolve. Pure lookup against the identity rules. No model.
+# ---------------------------------------------------------------------------
+def resolve_identity(state: ResolveState) -> dict:
+    pn = state.get("part_number")                       # may be None if parsing found nothing
+
+    if not pn:                                          # nothing to look up
+        return {"status": "no_part_number",
+                "resolution": {},
+                "candidates": [],
+                "trace": _log(state, "resolve_identity: no part number in request")}
+
+    res = tools.resolve_part_number(pn)                 # the deterministic classifier built in session 2
+    return {"resolution": res,
+            "status": res["status"],                    # lifted out so the router reads one field
+            "candidates": res.get("identifying_matches", []) or res.get("weak_matches", []),
+            "trace": _log(state, f"resolve_identity: {pn} -> {res['status']}"),
+            "tool_calls": state.get("tool_calls", 0) + 1}
+
+
+# ---------------------------------------------------------------------------
+# Router. Conditional edges, not a node: it only reads state and names the
+# next step, so the branching logic stays visible in the graph definition.
+# ---------------------------------------------------------------------------
+def route_after_resolve(state: ResolveState) -> str:
+    status = state.get("status")                        # set by resolve_identity
+
+    if status == "resolved":                            # exactly one item identified
+        return "enrich"                                 # the clean path
+    if status == "historical_only":                     # the number is retired; the chain is the answer
+        return "enrich"                                 # same path: enrich walks the chain
+    if status in ("ambiguous", "multiple_matches"):     # the number cannot settle which item is meant
+        return "disambiguate"                           # attempt attribute-based narrowing
+    return "escalate"                                   # not_found, specification_number, no_part_number
+
+
+# ---------------------------------------------------------------------------
+# Node 3: enrich. Walks the supersession chain, finds equivalents, checks
+# stock. Three deterministic tool calls, no model.
+# ---------------------------------------------------------------------------
+def enrich(state: ResolveState) -> dict:
+    chosen = state.get("current_niin")                  # set when disambiguate already picked an item
+    cands = state.get("candidates") or []               # the items identified upstream
+    hist = state.get("resolution", {}).get("historical_matches") or []   # retired references, used when nothing current matched
+    niin = chosen or (cands[0]["NIIN"] if cands else
+                      hist[0]["NIIN"] if hist else None)        # prefer an explicit choice, then current, then historical
+
+    if not niin:                                        # nothing to enrich against
+        return {"trace": _log(state, "enrich: no NIIN to enrich"),
+                "escalation_reason": "no item to enrich"}
+
+    chain = tools.walk_supersession(niin)               # follow replacements to the current item
+    current = chain["current_item"]                     # what the requester should actually order
+    equivalents = tools.find_equivalents(current)       # other stock numbers for the same physical item
+    stock = tools.check_stock(current)                  # simulated inventory for it
+
+    return {"chain": chain["chain"],
+            "current_niin": current,
+            "equivalents": equivalents["equivalents"],
+            "stock": stock,
+            "trace": _log(state, f"enrich: {niin} -> {current} "
+                                 f"({chain['hops']} hops, {equivalents['equivalent_count']} equivalents, "
+                                 f"{stock['total_on_hand']} on hand)"),
+            "tool_calls": state.get("tool_calls", 0) + 3}       # three tool calls attributed to this node
+
+
+# ---------------------------------------------------------------------------
+# Node 4: disambiguate. The one place a model earns its cost - weighing
+# recorded attributes against what a requester described. Without a model, or
+# when the attributes do not separate the candidates, the run pauses for a
+# person rather than picking.
+# ---------------------------------------------------------------------------
+def disambiguate(state: ResolveState) -> dict:
+    cands = state.get("candidates") or []               # the competing items
+    described = state.get("described_attributes") or {} # what the requester told us, if anything
+
+    enriched = []                                       # candidates with their recorded attributes attached
+    for c in cands[:8]:                                 # cap at eight: beyond that, a person should decide anyway
+        part = tools.get_part(c["NIIN"])                # pull the master record and attributes
+        enriched.append({"niin": c["NIIN"],
+                         "item_name": c.get("ITEM_NAME"),
+                         "attribute_count": part.get("attribute_count", 0),
+                         "attributes": {a["attribute"]: a["value"] for a in part.get("attributes", [])}})
+
+    llm = _get_llm()                                    # may be None
+
+    if llm is None or not described:                    # no model, or nothing to compare against
+        choice = interrupt({                            # pause the run and surface the decision to a person
+            "question": "Which item does this request refer to?",
+            "request": state["raw_request"],
+            "candidates": enriched,
+            "reason": "no model configured" if llm is None else "requester stated no attributes to match on",
+        })                                              # on resume, interrupt() returns whatever the caller passed back
+        return {"current_niin": choice,                 # the human's answer becomes the resolution
+                "candidates": [c for c in cands if c["NIIN"] == choice],      # narrow so downstream agrees with the choice
+                "trace": _log(state, f"disambiguate: escalated to human -> {choice}"),
+                "tool_calls": state.get("tool_calls", 0) + len(enriched)}
+
+    prompt = (                                          # the model compares, it does not invent
+        "A maintenance requester described a part. Below are catalogue items "
+        "that share the quoted part number, with their recorded attributes. "
+        "Decide which item the request refers to. Reply with the NIIN alone, "
+        "or the word UNCERTAIN if the recorded attributes do not settle it. "
+        "Do not choose on the basis of anything not recorded below.\n\n"
+        f"Requester described: {described}\n\n"
+        f"Candidates: {enriched}"
+    )
+    reply = llm.invoke(prompt).content.strip()          # a single comparison call
+    valid = {c["niin"] for c in enriched}               # the model may only return a NIIN that was offered
+
+    if reply not in valid:                              # covers both UNCERTAIN and any hallucinated value
+        choice = interrupt({                            # same pause as the no-model path
+            "question": "Which item does this request refer to?",
+            "request": state["raw_request"],
+            "candidates": enriched,
+            "reason": f"model returned '{reply}', which did not resolve to a candidate",
+        })
+        return {"current_niin": choice,
+                "candidates": [c for c in cands if c["NIIN"] == choice],
+                "trace": _log(state, f"disambiguate: model uncertain -> human chose {choice}"),
+                "llm_calls": state.get("llm_calls", 0) + 1,
+                "tool_calls": state.get("tool_calls", 0) + len(enriched)}
+
+    return {"candidates": [c for c in cands if c["NIIN"] == reply],      # narrow to the chosen item
+            "current_niin": reply,
+            "trace": _log(state, f"disambiguate: model selected {reply}"),
+            "llm_calls": state.get("llm_calls", 0) + 1,
+            "tool_calls": state.get("tool_calls", 0) + len(enriched)}
+
+
+# ---------------------------------------------------------------------------
+# Node 5: validate. Entirely deterministic. Every claim the answer will make
+# is checked against a tool return here, so the composer cannot assert
+# anything the data does not support.
+# ---------------------------------------------------------------------------
+def validate(state: ResolveState) -> dict:
+    niin = state.get("current_niin")                    # the item the answer will name
+    checks = {}                                         # each check records pass or fail
+
+    if not niin:                                        # nothing to validate
+        return {"validation": {"item_identified": False},
+                "escalation_reason": "no item identified",
+                "trace": _log(state, "validate: no item to validate")}
+
+    part = tools.get_part(niin)                         # the authoritative record for the named item
+    in_scope = part.get("status") == "found"            # absent means outside the loaded supply classes, not non-existent
+    checks["item_in_scope"] = in_scope                  # named honestly: this is a scope question, not an existence one
+
+    if not in_scope:                                    # nothing further can be checked, and nothing may be asserted
+        return {"validation": checks,
+                "escalation_reason": (f"replacement item {niin} lies outside the supply classes loaded in this "
+                                      f"system (4820, 3110, 5331). Look it up in the full catalogue."),
+                "trace": _log(state, f"validate: {niin} out of scope - cannot verify"),
+                "tool_calls": state.get("tool_calls", 0) + 1}
+
+    checks["procurable"] = part.get("procurable", False)                # not item-reduced out of procurement
+    checks["has_attributes"] = part.get("attribute_count", 0) > 0       # anything can be verified about it
+    checks["chain_terminates_live"] = not bool(                         # the named item has no further replacement
+        tools.walk_supersession(niin)["chain"]
+    )
+
+    stock = state.get("stock") or {}                    # inventory, if enrich ran
+    checks["stock_checked"] = bool(stock)               # distinguishes "no stock" from "not looked up"
+    checks["stock_source_simulated"] = stock.get("data_source") == "SIMULATED"   # provenance travels into the answer
+
+    blocking = [k for k in ("item_in_scope", "procurable") if not checks.get(k, False)]   # only these two stop an answer
+
+    return {"validation": checks,
+            "escalation_reason": f"failed checks: {', '.join(blocking)}" if blocking else None,
+            "trace": _log(state, f"validate: {sum(1 for v in checks.values() if v)}/{len(checks)} checks passed"
+                                 + (f" - BLOCKING: {blocking}" if blocking else "")),
+            "tool_calls": state.get("tool_calls", 0) + 2}
+
+
+def route_after_validate(state: ResolveState) -> str:
+    return "escalate" if state.get("escalation_reason") else "compose"   # one blocking failure sends the run to a person
+
+
+# ---------------------------------------------------------------------------
+# Node 6: compose. Assembles the answer from state only. No model, and nothing
+# here may introduce a value that is not already in state.
+# ---------------------------------------------------------------------------
+def compose_answer(state: ResolveState) -> dict:
+    niin = state["current_niin"]                        # the item to report
+    part = tools.get_part(niin)                         # one lookup for the display name
+    name = part["master"]["ITEM_NAME"]                  # the approved item name, which may be a placeholder
+    chain = state.get("chain") or []                    # supersession hops, if the original was retired
+    equivalents = state.get("equivalents") or []        # other stock numbers for the same item
+    stock = state.get("stock") or {}                    # simulated inventory
+
+    named = bool(name) and name != "UNKNOWN"            # UNKNOWN is the catalogue's placeholder, not a description
+    label = f"NIIN {niin} - {name}" if named else f"NIIN {niin} (no approved item name recorded)"
+
+    lines = []                                          # built as a list, joined at the end
+    via_historical = state.get("status") == "historical_only"           # the quoted number was a retired reference
+    if chain:                                           # the item itself was replaced
+        lines.append(f"The number you quoted is superseded. Current item: {label} "
+                     f"(after {len(chain)} replacement step{'s' if len(chain) > 1 else ''}).")
+    elif via_historical:                                # the item is current but the number is not
+        lines.append(f"{label}. The item is current, but the number you quoted is a retired reference "
+                     f"for it - use the NIIN or a current part number in future requests.")
+    else:                                               # both the number and the item are current
+        lines.append(f"{label}. This is the current item.")
+        
+    if equivalents:                                     # duplicates matter because stock may sit under the other number
+        strong = [e for e in equivalents if e["confidence_tier"] == "same_cage"]
+        if strong:                                      # only the high-confidence tier is stated as fact
+            lines.append(f"Also catalogued as {', '.join(e['equivalent_niin'] for e in strong[:3])} "
+                         f"(same manufacturer part number - check stock under those too).")
+        weak = [e for e in equivalents if e["confidence_tier"] == "cross_cage"]
+        if weak and not strong:                         # weaker evidence is reported as possible, not as fact
+            lines.append(f"Possibly also {', '.join(e['equivalent_niin'] for e in weak[:3])}, "
+                         f"but under a different manufacturer code - verify before treating as the same part.")
+
+    if stock.get("lines"):                              # inventory was looked up and returned rows
+        held = [l for l in stock["lines"] if l["qty_on_hand"] > 0]       # only sites with stock are worth naming
+        if held:                                        # at least one site holds it
+            where = ", ".join(f"{l['plant_name']} ({l['qty_on_hand']} in {l['bin']})" for l in held)
+            lines.append(f"In stock: {where}. [inventory figures are SIMULATED]")
+        else:                                           # stocked as a line item but at zero
+            lines.append("No stock on hand at any plant. [inventory figures are SIMULATED]")
+
+    if not state.get("validation", {}).get("has_attributes"):   # the honest caveat when nothing can be verified
+        lines.append("Note: no technical attributes are recorded against this item, "
+                     "so its specifications cannot be verified from the catalogue.")
+
+    return {"answer": "\n".join(lines),
+            "trace": _log(state, "compose_answer: built from state"),
+            "tool_calls": state.get("tool_calls", 0) + 1}
+
+
+# ---------------------------------------------------------------------------
+# Node 7: escalate. The terminal node for everything that cannot be concluded
+# safely. It states what was tried, which is what makes an escalation useful
+# to the person receiving it.
+# ---------------------------------------------------------------------------
+def escalate(state: ResolveState) -> dict:
+    reason = state.get("escalation_reason") or f"unresolved status: {state.get('status')}"
+    detail = {                                          # everything a person needs to pick up where the run stopped
+        "request": state.get("raw_request"),
+        "part_number": state.get("part_number"),
+        "resolution_status": state.get("status"),
+        "candidates_considered": len(state.get("candidates") or []),
+        "steps_taken": state.get("trace", []),
+    }
+    return {"answer": f"ESCALATED: {reason}",
+            "escalation_reason": reason,
+            "validation": {**(state.get("validation") or {}), "escalation_detail": detail},
+            "trace": _log(state, f"escalate: {reason}")}
+
+
+# ---------------------------------------------------------------------------
+# Graph assembly. The shape of the control flow is declared here in one place,
+# which is the reason for using a state machine rather than nested functions.
+# ---------------------------------------------------------------------------
+def build_graph():
+    g = StateGraph(ResolveState)                        # typed state is enforced by the graph
+
+    g.add_node("parse", parse_request)                  # free text in, part number out
+    g.add_node("resolve", resolve_identity)             # identity rules
+    g.add_node("disambiguate", disambiguate)            # the only node that may pause for a person
+    g.add_node("enrich", enrich)                        # chain, equivalents, stock
+    g.add_node("validate", validate)                     # deterministic checks
+    g.add_node("compose", compose_answer)               # answer assembly
+    g.add_node("escalate", escalate)                     # terminal failure path
+
+    g.add_edge(START, "parse")                          # every run begins by parsing the request
+    g.add_edge("parse", "resolve")                      # then applies the identity rules
+
+    g.add_conditional_edges("resolve", route_after_resolve, {           # branch on resolution status
+        "enrich": "enrich",
+        "disambiguate": "disambiguate",
+        "escalate": "escalate",
+    })
+
+    g.add_edge("disambiguate", "enrich")                # once an item is chosen, enrich it like any other
+    g.add_edge("enrich", "validate")                    # enrichment always precedes validation
+
+    g.add_conditional_edges("validate", route_after_validate, {          # a blocking check sends the run to a person
+        "compose": "compose",
+        "escalate": "escalate",
+    })
+
+    g.add_edge("compose", END)                          # successful terminal
+    g.add_edge("escalate", END)                         # escalated terminal
+
+    return g.compile(checkpointer=InMemorySaver())      # checkpointing is what makes interrupt and resume possible

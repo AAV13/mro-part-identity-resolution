@@ -94,6 +94,11 @@ load("ref_fsc_inc", f"""
     SELECT * FROM read_csv_auto('{RAW}/h-series/V_H2_FSC_INC.CSV', all_varchar=true)
 """)                                                    # which item names are valid within which class; constrains the label space per FSC
 
+load("part_master_full", f"""
+    SELECT FSC, NIIN, ITEM_NAME
+    FROM read_csv_auto('{RAW}/identification/P_FLIS_NSN.CSV', all_varchar=true)
+""")                                                    # whole catalogue, three columns only: existence and naming for any NIIN
+
 print()                                                 # blank line before the summary
 print(f"database written to {DB}")                      # confirm where the artefact landed
 print("tables:")                                        # list what is now queryable, as a sanity check
