@@ -110,67 +110,77 @@ def parse_request(state: ResolveState) -> dict:
                 "llm_calls": state.get("llm_calls", 0)} # no model call, and no heuristic either
 
     raw = state["raw_request"]                          # the requester's text
-    llm = _get_llm()                                    # may be None
 
-    if llm is None:                                     # deterministic fallback path
-        tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/.]{2,}", raw)     # single tokens; dots included
-        tokens = [t.strip(".") for t in tokens]         # trailing sentence periods are not part of the number
-        tokens = [t for t in tokens
-                  if any(c.isdigit() for c in t)        # a part number contains a digit; prose words do not
-                  and t.upper() not in STOPWORDS]       # and is not a request word that happens to be long
-        pn = max(tokens, key=len) if tokens else None   # longest remaining token is the usual heuristic
+    # Build candidate spans of one to three consecutive tokens, then test each
+    # against the catalogue. A regex cannot know where a part number ends -
+    # "114 3/4IN" is one number and a token-splitting pattern yields "3/4IN" -
+    # but the catalogue can decide: the longest span it recognises is correct.
+    # Catalogue lookups are cheap, so this also removes the model from the
+    # common path entirely.
+    words = raw.split()                                 # token order matters, so split on whitespace
+    spans = []                                          # (length_in_chars, span_text)
+    for start in range(len(words)):                     # every starting position
+        for size in (3, 2, 1):                          # three-token spans down to one
+            if start + size > len(words):               # span would run past the end of the request
+                continue
+            span = " ".join(words[start:start + size]).strip(".,;:")      # strip sentence punctuation
+            if len(span) < 3:                           # too short to be a part number
+                continue
+            if not any(c.isdigit() for c in span):      # a part number contains a digit; prose does not
+                continue
+            if span.upper() in STOPWORDS:               # a request word that happens to contain a digit
+                continue
+            spans.append((len(span), span))             # keep it as a candidate
+
+    spans = sorted(set(spans), reverse=True)[:12]       # dedupe, longest first, and cap the lookups
+    pn = None                                           # the first span the catalogue recognises
+    for _, span in spans:                               # longest candidate tried first
+        if tools.resolve_part_number(span)["status"] != "not_found":
+            pn = span                                   # the catalogue recognises this span
+            break                                       # longest match wins, so stop
+
+    if pn:                                              # a span resolved, so no model is needed
         return {"part_number": pn,
-                "described_attributes": {},             # no attribute extraction without a model
-                "trace": _log(state, f"parse_request: regex fallback -> {pn}"),
-                "llm_calls": state.get("llm_calls", 0)} # unchanged, since no model was called
+                "described_attributes": {},             # extracted lazily in disambiguate, only if required
+                "trace": _log(state, f"parse_request: span match -> {pn} ({len(spans)} spans tested)"),
+                "tool_calls": state.get("tool_calls", 0) + len(spans),       # catalogue lookups, not model calls
+                "llm_calls": state.get("llm_calls", 0)} # unchanged: nothing was called
+
+    llm = _get_llm()                                    # only now is a model worth paying for
+    if llm is None:                                     # no model available and nothing resolved
+        return {"part_number": None,
+                "described_attributes": {},
+                "trace": _log(state, f"parse_request: no span resolved ({len(spans)} tested), no model configured"),
+                "tool_calls": state.get("tool_calls", 0) + len(spans),
+                "llm_calls": state.get("llm_calls", 0)}
 
     prompt = (                                          # extraction only; the model is told not to interpret
-        "Extract from this maintenance request: the part number, and any "
-        "technical attributes the requester states - material, dimensions, "
-        "pressure or temperature rating, media, thread or connection type, "
-        "load direction, shape, style, or any other stated physical property. "
-        "Reply as JSON with keys 'part_number' and 'attributes'.\n\n"
-        "Rules. Every value you return must appear verbatim in the request "
-        "text. If the request states no attributes, return an empty object for "
-        "'attributes' - do not infer typical or likely values for this kind of "
-        "part. If no part number is present, use null.\n\n"
-        "Part numbers in this catalogue may contain spaces, slashes and "
-        "dots, and often carry a size suffix. Capture the complete number "
-        "exactly as written - '114 3/4IN' is one part number, not '114'. "
-        "Do not stop at the first space.\n\n"
+        "Extract the part number from this maintenance request. Reply as JSON "
+        "with the key 'part_number'. The number must appear verbatim in the "
+        "text; if none is present, use null.\n\n"
+        "Part numbers in this catalogue may contain spaces, slashes and dots, "
+        "and often carry a size suffix. Capture the complete number exactly as "
+        "written - '114 3/4IN' is one part number, not '114'. Do not stop at "
+        "the first space.\n\n"
         f"Request: {raw}"
     )
-    reply = _text(llm.invoke(prompt))                   # a single call; no tools are exposed to the model here
-    import json                                         # imported locally since it is only needed on this path
+    reply = _text(llm.invoke(prompt))                   # a single call, on the minority path
+    import json                                         # imported locally since it is only needed here
+    start, end = reply.find("{"), reply.rfind("}")      # locate the JSON object in the reply
     try:                                                # model output is untrusted and may not be valid JSON
-        parsed = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])   # slice to the outermost braces
+        parsed = json.loads(reply[start:end + 1]) if start >= 0 and end > start else {}
         pn = parsed.get("part_number")                  # may legitimately be null
-        attrs = parsed.get("attributes") or {}          # default to empty rather than None
-    except Exception:                                   # malformed output is a parse failure, not a crash
-        pn, attrs = None, {}                            # fall through to escalation downstream
+    except Exception:                                   # malformed JSON is a parse failure, not a crash
+        pn = None                                       # fall through to escalation downstream
 
-    # Grounding check on extraction. The model was observed inventing five
-    # attributes from a request that stated none, which then diverted control
-    # flow away from a human pause. Instructing it not to is necessary but not
-    # sufficient: anything it returns that does not appear in the source text is
-    # dropped here, so a fabrication cannot reach the rest of the graph.
-    low = raw.lower()                                   # one lowercase copy for substring checks
-    verified = {}                                       # attributes whose values are actually present in the request
-    for k, v in attrs.items():                          # check each extracted field independently
-        if v is None:                                   # nothing to verify
-            continue
-        if str(v).lower() in low:                       # the value appears verbatim in the source
-            verified[k] = v                             # keep it
-    dropped = len(attrs) - len(verified)                # how many were fabricated, counted for the trace
-
-    if pn and pn.lower() not in low:                    # the part number gets the same treatment
-        pn = None                                       # a number not present in the text was invented
+    if pn and pn.lower() not in raw.lower():            # a number not present in the text was invented
+        pn = None                                       # grounding check, same principle as elsewhere
 
     return {"part_number": pn,
-            "described_attributes": verified,           # only grounded attributes reach disambiguate
-            "trace": _log(state, f"parse_request: llm -> {pn}, {len(verified)} attributes verified"
-                                 + (f", {dropped} dropped as ungrounded" if dropped else "")),
-            "llm_calls": state.get("llm_calls", 0) + 1} # one model call attributed to this node
+            "described_attributes": {},                 # extracted lazily in disambiguate, only if required
+            "trace": _log(state, f"parse_request: llm fallback -> {pn}"),
+            "tool_calls": state.get("tool_calls", 0) + len(spans),
+            "llm_calls": state.get("llm_calls", 0) + 1} # one call, and only because no span resolved
 
 # ---------------------------------------------------------------------------
 # Node 2: resolve. Pure lookup against the identity rules. No model.
@@ -301,7 +311,6 @@ def _deterministic_match(raw_request: str, enriched: list):
 
 def disambiguate(state: ResolveState) -> dict:
     cands = state.get("candidates") or []               # the competing items
-    described = state.get("described_attributes") or {} # what the requester told us, if anything
 
     enriched = []                                       # candidates with their recorded attributes attached
     for c in cands[:8]:                                 # cap at eight: beyond that, a person should decide anyway
@@ -311,30 +320,83 @@ def disambiguate(state: ResolveState) -> dict:
                          "attribute_count": part.get("attribute_count", 0),
                          "attributes": {a["attribute"]: a["value"] for a in part.get("attributes", [])}})
 
-    llm = _get_llm()                                    # may be None
-    # Deterministic tiers run first, exactly as they do everywhere else in this
-    # system. The model is reserved for matches that need world knowledge.
-    picked, why = _deterministic_match(state["raw_request"], enriched)   # match records against the request text
-    if picked:                                          # a rule settled it, so no model call and no pause
+    # Deterministic matching runs first and reads the raw request directly, so
+    # it needs no extraction. Attributes are pulled only if this fails, which
+    # puts the model cost on the minority of cases that actually need it.
+    picked, why = _deterministic_match(state["raw_request"], enriched)
+    if picked:                                          # a rule settled it: no model call and no pause
         return {"candidates": [c for c in cands if c["NIIN"] == picked],
                 "current_niin": picked,
                 "disambiguation_choice": picked,
                 "paused": False,                        # no human was interrupted
                 "trace": _log(state, f"disambiguate: resolved deterministically by {why} -> {picked}"),
-                "tool_calls": state.get("tool_calls", 0) + len(enriched)}    # no llm_calls increment: none were made
-    
-    if llm is None or not described:                    # no model, or nothing to compare against
+                "tool_calls": state.get("tool_calls", 0) + len(enriched)}
+
+    llm = _get_llm()                                    # may be None
+
+    if llm is None:                                     # nothing deterministic worked and no model available
         choice = interrupt({                            # pause the run and surface the decision to a person
             "question": "Which item does this request refer to?",
             "request": state["raw_request"],
             "candidates": enriched,
-            "reason": "no model configured" if llm is None else "requester stated no attributes to match on",
-        })                                              # on resume, interrupt() returns whatever the caller passed back
-        return {"current_niin": choice,                 # the human's answer becomes the resolution
-                "disambiguation_choice": choice,        # recorded separately: enrichment may move current_niin on
-                "candidates": [c for c in cands if c["NIIN"] == choice],      # narrow so downstream agrees
-                "paused": True,                         # recorded so the harness can assert that a pause happened
+            "reason": "no deterministic match and no model configured",
+        })
+        return {"current_niin": choice,
+                "disambiguation_choice": choice,
+                "candidates": [c for c in cands if c["NIIN"] == choice],
+                "paused": True,
                 "trace": _log(state, f"disambiguate: escalated to human -> {choice}"),
+                "tool_calls": state.get("tool_calls", 0) + len(enriched)}
+
+    described = state.get("described_attributes") or {} # may be present if a caller supplied it
+    extraction_calls = 0                                # counted separately, since this call is conditional
+    dropped = 0                                         # fabricated values caught by the grounding check
+
+    if not described:                                   # extract now, on the minority path that needs it
+        ex_prompt = (                                   # same grounding discipline as the parse node
+            "List the technical attributes this maintenance request states "
+            "about the part - material, dimensions, pressure or temperature "
+            "rating, media, thread or connection type, load direction, shape "
+            "or style. Reply as JSON mapping attribute name to value. Every "
+            "value must appear verbatim in the text. If the request states no "
+            "attributes, reply with an empty object.\n\n"
+            f"Request: {state['raw_request']}"
+        )
+        import json                                     # local import, as elsewhere
+        raw_reply = ""                                  # kept for the drop count below
+        try:                                            # untrusted output
+            raw_reply = _text(llm.invoke(ex_prompt))    # one call
+            s, e = raw_reply.find("{"), raw_reply.rfind("}")             # locate the JSON object
+            described = json.loads(raw_reply[s:e + 1]) if s >= 0 and e > s else {}
+        except Exception:                               # malformed output means no attributes, not a crash
+            described = {}
+        extraction_calls = 1                            # one model call attributable to this node
+
+        # Grounding check. The model was observed fabricating attributes from a
+        # request stating none, which diverts control flow. Drops are counted
+        # rather than silent, so the rate of false rejection can be measured
+        # against the rate of fabrication instead of assumed.
+        low = state["raw_request"].lower()              # one lowercase copy for substring checks
+        before = len(described)                         # how many the model returned
+        described = {k: v for k, v in described.items()
+                     if v and str(v).lower() in low}    # keep only values present in the source text
+        dropped = before - len(described)               # the figure worth watching
+
+    if not described:                                   # nothing stated, so there is nothing to compare on
+        choice = interrupt({                            # pause rather than let the model guess
+            "question": "Which item does this request refer to?",
+            "request": state["raw_request"],
+            "candidates": enriched,
+            "reason": "no deterministic match and no attributes stated in the request",
+        })
+        return {"current_niin": choice,
+                "disambiguation_choice": choice,
+                "candidates": [c for c in cands if c["NIIN"] == choice],
+                "paused": True,
+                "trace": _log(state, f"disambiguate: no attributes to match on"
+                                     + (f" ({dropped} dropped as ungrounded)" if dropped else "")
+                                     + f" -> human chose {choice}"),
+                "llm_calls": state.get("llm_calls", 0) + extraction_calls,
                 "tool_calls": state.get("tool_calls", 0) + len(enriched)}
 
     prompt = (                                          # the model compares, it does not invent
@@ -349,30 +411,30 @@ def disambiguate(state: ResolveState) -> dict:
         f"Requester described: {described}\n\n"
         f"Candidates: {enriched}"
     )
-    reply = _text(llm.invoke(prompt)).strip()           # a single comparison call, content normalised to text
+    reply = _text(llm.invoke(prompt)).strip()           # a single comparison call
     valid = {c["niin"] for c in enriched}               # the model may only return a NIIN that was offered
 
     if reply not in valid:                              # covers both UNCERTAIN and any hallucinated value
-        choice = interrupt({                            # same pause as the no-model path
+        choice = interrupt({                            # same pause as the paths above
             "question": "Which item does this request refer to?",
             "request": state["raw_request"],
             "candidates": enriched,
             "reason": f"model returned '{reply}', which did not resolve to a candidate",
         })
         return {"current_niin": choice,
-                "disambiguation_choice": choice,        # the person decided, not the model
+                "disambiguation_choice": choice,
                 "candidates": [c for c in cands if c["NIIN"] == choice],
-                "paused": True,                         # a pause still occurred, just after a model attempt
+                "paused": True,
                 "trace": _log(state, f"disambiguate: model uncertain -> human chose {choice}"),
-                "llm_calls": state.get("llm_calls", 0) + 1,
+                "llm_calls": state.get("llm_calls", 0) + 1 + extraction_calls,
                 "tool_calls": state.get("tool_calls", 0) + len(enriched)}
 
     return {"candidates": [c for c in cands if c["NIIN"] == reply],      # narrow to the chosen item
             "current_niin": reply,
-            "disambiguation_choice": reply,             # the model's decision, scored independently of what follows
+            "disambiguation_choice": reply,
             "paused": False,                            # the model settled it without human input
             "trace": _log(state, f"disambiguate: model selected {reply}"),
-            "llm_calls": state.get("llm_calls", 0) + 1,
+            "llm_calls": state.get("llm_calls", 0) + 1 + extraction_calls,
             "tool_calls": state.get("tool_calls", 0) + len(enriched)}
 
 # ---------------------------------------------------------------------------
