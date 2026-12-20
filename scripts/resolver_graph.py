@@ -22,7 +22,11 @@ from typing import TypedDict, Optional                  # typed state is the poi
 
 sys.path.insert(0, "scripts")                           # so the MCP server module can be imported as a library
 import mro_mcp_server as tools                          # the read-only tool layer built in session 2
-
+import logging                                          # the Google SDK and httpx log every call at INFO by default
+import logging                                          # the Google SDK configures a root handler at INFO
+logging.getLogger().setLevel(logging.WARNING)           # raise the root level, which the SDK's handler inherits
+for _noisy in ("httpx", "google_genai", "google.genai", "httpcore"):     # belt and braces across SDK versions
+    logging.getLogger(_noisy).setLevel(logging.WARNING) # each one logs a line per request at INFO              # suppresses one HTTP line per model call
 from langgraph.graph import StateGraph, START, END       # the graph primitives
 from langgraph.checkpoint.memory import InMemorySaver    # durable-enough state for development; swap for Sqlite in production
 from langgraph.types import interrupt                    # pauses the run so a person can answer
@@ -57,7 +61,7 @@ class ResolveState(TypedDict, total=False):
     trace: list                                         # ordered log of every node and tool call
     tool_calls: int                                     # counted so cost and latency can be attributed
     llm_calls: int                                      # counted separately: this is the number the benchmark compares
-
+    disambiguation_choice: Optional[str]                # what disambiguate selected, before enrichment moves on
 
 def _log(state: ResolveState, message: str) -> list:    # helper so every node logs in the same shape
     return state.get("trace", []) + [message]           # returns a new list rather than mutating, keeping state immutable
@@ -68,10 +72,24 @@ def _get_llm():                                         # lazy loader so the mod
         return None                                     # callers branch on None rather than catching an exception
     try:                                                # the provider package is optional
         from langchain_google_genai import ChatGoogleGenerativeAI       # imported here, not at module level
-        return ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)   # temperature 0: extraction, not writing
+        return ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")    # temperature omitted: this family ignores it
     except ImportError:                                 # key present but package missing
         return None                                     # degrade rather than crash
 
+def _text(message) -> str:                              # normalises a model reply to plain text
+    """Recent LangChain versions return .content as a list of content blocks
+    rather than a string. Both forms occur across providers and versions, so
+    every call site goes through here instead of assuming one shape."""
+    content = message.content                           # may be a string or a list
+    if isinstance(content, str):                        # the older, simpler shape
+        return content                                  # nothing to flatten
+    parts = []                                          # accumulate the text of each block
+    for block in content:                               # blocks may be plain strings or dicts
+        if isinstance(block, str):                      # some providers emit bare strings
+            parts.append(block)
+        elif isinstance(block, dict):                   # the usual shape: {"type": "text", "text": ...}
+            parts.append(block.get("text") or block.get("content") or "")   # tolerate either key
+    return "".join(parts)                               # one string, which is what the callers expect
 
 # ---------------------------------------------------------------------------
 # Node 1: parse. With a model, pull the part number and any attributes out of
@@ -95,7 +113,7 @@ def parse_request(state: ResolveState) -> dict:
     llm = _get_llm()                                    # may be None
 
     if llm is None:                                     # deterministic fallback path
-        tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/.]{2,}", raw)     # single tokens; dots included for numbers like 010.303.0072
+        tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/.]{2,}", raw)     # single tokens; dots included
         tokens = [t.strip(".") for t in tokens]         # trailing sentence periods are not part of the number
         tokens = [t for t in tokens
                   if any(c.isdigit() for c in t)        # a part number contains a digit; prose words do not
@@ -108,24 +126,50 @@ def parse_request(state: ResolveState) -> dict:
 
     prompt = (                                          # extraction only; the model is told not to interpret
         "Extract from this maintenance request: the part number, and any "
-        "technical attributes the requester states (material, size, pressure, "
-        "temperature, media). Reply as JSON with keys 'part_number' and "
-        "'attributes'. If no part number is present, use null. Do not guess "
-        "a part number that is not written in the text.\n\n"
+        "technical attributes the requester states - material, dimensions, "
+        "pressure or temperature rating, media, thread or connection type, "
+        "load direction, shape, style, or any other stated physical property. "
+        "Reply as JSON with keys 'part_number' and 'attributes'.\n\n"
+        "Rules. Every value you return must appear verbatim in the request "
+        "text. If the request states no attributes, return an empty object for "
+        "'attributes' - do not infer typical or likely values for this kind of "
+        "part. If no part number is present, use null.\n\n"
+        "Part numbers in this catalogue may contain spaces, slashes and "
+        "dots, and often carry a size suffix. Capture the complete number "
+        "exactly as written - '114 3/4IN' is one part number, not '114'. "
+        "Do not stop at the first space.\n\n"
         f"Request: {raw}"
     )
-    reply = llm.invoke(prompt).content                  # a single call; no tools are exposed to the model here
+    reply = _text(llm.invoke(prompt))                   # a single call; no tools are exposed to the model here
     import json                                         # imported locally since it is only needed on this path
     try:                                                # model output is untrusted and may not be valid JSON
-        parsed = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])   # slice to the outermost braces before parsing
+        parsed = json.loads(reply[reply.find("{"):reply.rfind("}") + 1])   # slice to the outermost braces
         pn = parsed.get("part_number")                  # may legitimately be null
         attrs = parsed.get("attributes") or {}          # default to empty rather than None
     except Exception:                                   # malformed output is a parse failure, not a crash
         pn, attrs = None, {}                            # fall through to escalation downstream
 
+    # Grounding check on extraction. The model was observed inventing five
+    # attributes from a request that stated none, which then diverted control
+    # flow away from a human pause. Instructing it not to is necessary but not
+    # sufficient: anything it returns that does not appear in the source text is
+    # dropped here, so a fabrication cannot reach the rest of the graph.
+    low = raw.lower()                                   # one lowercase copy for substring checks
+    verified = {}                                       # attributes whose values are actually present in the request
+    for k, v in attrs.items():                          # check each extracted field independently
+        if v is None:                                   # nothing to verify
+            continue
+        if str(v).lower() in low:                       # the value appears verbatim in the source
+            verified[k] = v                             # keep it
+    dropped = len(attrs) - len(verified)                # how many were fabricated, counted for the trace
+
+    if pn and pn.lower() not in low:                    # the part number gets the same treatment
+        pn = None                                       # a number not present in the text was invented
+
     return {"part_number": pn,
-            "described_attributes": attrs,
-            "trace": _log(state, f"parse_request: llm -> {pn}, {len(attrs)} attributes"),
+            "described_attributes": verified,           # only grounded attributes reach disambiguate
+            "trace": _log(state, f"parse_request: llm -> {pn}, {len(verified)} attributes verified"
+                                 + (f", {dropped} dropped as ungrounded" if dropped else "")),
             "llm_calls": state.get("llm_calls", 0) + 1} # one model call attributed to this node
 
 # ---------------------------------------------------------------------------
@@ -211,6 +255,50 @@ def enrich(state: ResolveState) -> dict:
 # when the attributes do not separate the candidates, the run pauses for a
 # person rather than picking.
 # ---------------------------------------------------------------------------
+def _deterministic_match(raw_request: str, enriched: list):
+    """Try to settle a disambiguation without the model.
+
+    Matches RECORDED values against the REQUEST TEXT, not stated values
+    against the records. The direction matters: the request is ground truth,
+    while the model's extraction is an interpretation that was observed
+    decomposing composite values - "OVERALL  STEEL" arriving as a bare
+    "steel" - which then matched unrelated attributes on the wrong item.
+    Matching this way removes the model from the decision entirely.
+
+    Where several candidates match, the longest matching recorded value wins,
+    because a longer phrase present verbatim in the request is more specific
+    evidence. A tie means neither is more specific, so the case is handed on
+    rather than guessed.
+
+    An earlier version matched the model's extracted values against records,
+    and a token-overlap tier sat beneath it. Both produced confident wrong
+    answers and were removed.
+
+    Returns (niin, reason) when one candidate is identified, else (None, None).
+    """
+    text = " ".join(raw_request.lower().split())        # normalised request: one space between tokens
+
+    best = []                                           # (length, niin, value) for every recorded value found in the request
+    for c in enriched:                                  # check each candidate independently
+        for recorded in c["attributes"].values():       # against each recorded value separately
+            value = " ".join(str(recorded).strip().lower().split())       # collapse FLIS double spacing
+            if len(value) < 4:                          # very short values collide with ordinary words
+                continue                                # not enough signal to be evidence
+            if value in text:                           # the requester wrote this recorded value verbatim
+                best.append((len(value), c["niin"], value))               # record it with its specificity
+
+    if not best:                                        # nothing recorded was stated
+        return None, None                               # hand it on
+
+    best.sort(reverse=True)                             # longest matching value first: most specific evidence
+    top_len = best[0][0]                                # the length of the most specific match
+    leaders = {niin for ln, niin, _ in best if ln == top_len}             # every candidate tied at that length
+
+    if len(leaders) == 1:                               # one candidate holds the most specific match
+        return best[0][1], f"request states '{best[0][2]}', recorded on this item"
+
+    return None, None                                   # tied on specificity: not ours to break
+
 def disambiguate(state: ResolveState) -> dict:
     cands = state.get("candidates") or []               # the competing items
     described = state.get("described_attributes") or {} # what the requester told us, if anything
@@ -224,7 +312,17 @@ def disambiguate(state: ResolveState) -> dict:
                          "attributes": {a["attribute"]: a["value"] for a in part.get("attributes", [])}})
 
     llm = _get_llm()                                    # may be None
-
+    # Deterministic tiers run first, exactly as they do everywhere else in this
+    # system. The model is reserved for matches that need world knowledge.
+    picked, why = _deterministic_match(state["raw_request"], enriched)   # match records against the request text
+    if picked:                                          # a rule settled it, so no model call and no pause
+        return {"candidates": [c for c in cands if c["NIIN"] == picked],
+                "current_niin": picked,
+                "disambiguation_choice": picked,
+                "paused": False,                        # no human was interrupted
+                "trace": _log(state, f"disambiguate: resolved deterministically by {why} -> {picked}"),
+                "tool_calls": state.get("tool_calls", 0) + len(enriched)}    # no llm_calls increment: none were made
+    
     if llm is None or not described:                    # no model, or nothing to compare against
         choice = interrupt({                            # pause the run and surface the decision to a person
             "question": "Which item does this request refer to?",
@@ -233,7 +331,8 @@ def disambiguate(state: ResolveState) -> dict:
             "reason": "no model configured" if llm is None else "requester stated no attributes to match on",
         })                                              # on resume, interrupt() returns whatever the caller passed back
         return {"current_niin": choice,                 # the human's answer becomes the resolution
-                "candidates": [c for c in cands if c["NIIN"] == choice],      # narrow so downstream agrees with the choice
+                "disambiguation_choice": choice,        # recorded separately: enrichment may move current_niin on
+                "candidates": [c for c in cands if c["NIIN"] == choice],      # narrow so downstream agrees
                 "paused": True,                         # recorded so the harness can assert that a pause happened
                 "trace": _log(state, f"disambiguate: escalated to human -> {choice}"),
                 "tool_calls": state.get("tool_calls", 0) + len(enriched)}
@@ -244,10 +343,13 @@ def disambiguate(state: ResolveState) -> dict:
         "Decide which item the request refers to. Reply with the NIIN alone, "
         "or the word UNCERTAIN if the recorded attributes do not settle it. "
         "Do not choose on the basis of anything not recorded below.\n\n"
+        "Note on the catalogue: material values are often scoped to a "
+        "sub-component rather than the whole item, so 'SEAT  ALUMINUM' means "
+        "the seat is aluminium. Judge accordingly.\n\n"
         f"Requester described: {described}\n\n"
         f"Candidates: {enriched}"
     )
-    reply = llm.invoke(prompt).content.strip()          # a single comparison call
+    reply = _text(llm.invoke(prompt)).strip()           # a single comparison call, content normalised to text
     valid = {c["niin"] for c in enriched}               # the model may only return a NIIN that was offered
 
     if reply not in valid:                              # covers both UNCERTAIN and any hallucinated value
@@ -258,6 +360,7 @@ def disambiguate(state: ResolveState) -> dict:
             "reason": f"model returned '{reply}', which did not resolve to a candidate",
         })
         return {"current_niin": choice,
+                "disambiguation_choice": choice,        # the person decided, not the model
                 "candidates": [c for c in cands if c["NIIN"] == choice],
                 "paused": True,                         # a pause still occurred, just after a model attempt
                 "trace": _log(state, f"disambiguate: model uncertain -> human chose {choice}"),
@@ -266,11 +369,11 @@ def disambiguate(state: ResolveState) -> dict:
 
     return {"candidates": [c for c in cands if c["NIIN"] == reply],      # narrow to the chosen item
             "current_niin": reply,
+            "disambiguation_choice": reply,             # the model's decision, scored independently of what follows
             "paused": False,                            # the model settled it without human input
             "trace": _log(state, f"disambiguate: model selected {reply}"),
             "llm_calls": state.get("llm_calls", 0) + 1,
             "tool_calls": state.get("tool_calls", 0) + len(enriched)}
-
 
 # ---------------------------------------------------------------------------
 # Node 5: validate. Entirely deterministic. Every claim the answer will make
