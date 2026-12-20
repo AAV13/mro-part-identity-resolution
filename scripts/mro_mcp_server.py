@@ -5,17 +5,24 @@ Every tool is a lookup against data/mro.duckdb. None of them write, and
 none of them reason - interpretation is the agent's job, which keeps the
 identity rules in SQL where they can be tested.
 
-Run directly for stdio transport, or register with a client such as
-Claude Desktop using the config in the project README.
+get_part distinguishes three outcomes rather than two: an item fully indexed
+by this system, an item that exists in the federal catalogue but sits outside
+the three supply classes loaded here, and an item that does not exist at all.
+Collapsing the middle case into "not found" would misreport a subsetting
+decision as a data gap.
+
+Run directly for stdio transport, or register with an MCP client.
 """
 
 import re                                               # for part number normalisation, which must match the ingest rule exactly
 import duckdb                                           # the catalogue store
-from mcp.server.mcpserver import MCPServer                   # official MCP Python SDK
+from mcp.server.mcpserver import MCPServer              # official MCP Python SDK, v2 API
 
 DB_PATH = "data/mro.duckdb"                             # relative to the project root, which the client config sets as cwd
 
-mcp = MCPServer("mro-catalog")                              # the server name clients will display
+mcp = MCPServer("mro-catalog")                          # the server name clients will display
+
+INDEXED_CLASSES = "4820, 3110, 5331"                    # stated in responses so the scope boundary is explicit to callers
 
 
 def q(sql, params=None):                                # one helper for every query, so connection handling lives in one place
@@ -36,9 +43,11 @@ def normalise(pn: str) -> str:                          # must mirror build_edge
 def resolve_part_number(part_number: str) -> dict:
     """Resolve a manufacturer or supplier part number to catalogue items.
 
-    Returns every item the number appears against, with the reference codes
-    that say whether the number actually identifies an item, is historical,
-    or cannot identify it without more information.
+    Identity is judged by exactly the rule the edge builder uses: RNVC 2 for
+    an item-identifying number, an approved RNCC category, and not a
+    specification number. Keeping the two in step matters - a resolver that
+    counts matches the edge builder rejects will disagree with its own
+    equivalence graph.
     """
     pn = normalise(part_number)                         # normalise before lookup, as the stored column is normalised
     rows = q("""
@@ -49,7 +58,10 @@ def resolve_part_number(part_number: str) -> dict:
                n.RNVC,
                m.FSC,
                m.ITEM_NAME,
-               m.CANCELLED_NIIN
+               m.CANCELLED_NIIN,
+               CASE WHEN n.RNVC = '2'
+                     AND n.RNCC IN ('3','5','2','1','8')
+                    THEN true ELSE false END AS is_identifying   -- the same rule part_number_identity applies
         FROM part_number_norm n
         JOIN part_master m ON n.NIIN = m.NIIN
         WHERE n.pn_norm = ?
@@ -58,47 +70,80 @@ def resolve_part_number(part_number: str) -> dict:
     if not rows:                                        # no match at all is a distinct outcome from an ambiguous match
         return {"query": part_number, "normalised": pn,
                 "status": "not_found",
-                "note": "No catalogue item carries this number. It may be a supplier's internal number, or mistyped."}
+                "note": "No indexed item carries this number. It may belong to another supply class, "
+                        "be a supplier's internal number, or be mistyped."}
 
     is_spec = q("SELECT niin_count FROM pn_standard WHERE pn_norm = ?", [pn])   # is this a specification covering a family?
     if is_spec:                                         # a specification number is not an item identifier
         return {"query": part_number, "normalised": pn,
                 "status": "specification_number",
                 "items_covered": is_spec[0]["niin_count"],
-                "note": "This number identifies a family of parts, not a single item. Additional attributes are needed."}
+                "note": "This number identifies a family of parts, not a single item. "
+                        "Additional attributes are needed to narrow it."}
 
-    identifying = [r for r in rows if r["RNVC"] == "2"]          # RNVC 2: the number identifies the item
+    short_numeric = pn.isdigit() and len(pn) <= 5       # bearing type designations such as 5207 or 6306
+    if short_numeric:                                   # excluded by the edge builder, so excluded here too
+        return {"query": part_number, "normalised": pn,
+                "status": "specification_number",
+                "items_covered": len({r["NIIN"] for r in rows}),
+                "note": "Short numeric designations identify a bearing type, not a single item. "
+                        "Additional attributes are needed to narrow it."}
+
+    identifying = [r for r in rows if r["is_identifying"]]              # every identifying reference row
     historical = [r for r in rows if r["RNVC"] == "9" or r["RNCC"] == "E"]   # retired or replaced reference
-    weak = [r for r in rows if r["RNVC"] == "1"]                 # cannot identify without additional information
+    weak = [r for r in rows if not r["is_identifying"]
+            and r["RNVC"] not in ("9",) and r["RNCC"] != "E"]           # neither identifying nor historical
 
-    if len(identifying) == 1:                           # the clean case: exactly one item is identified
-        status = "resolved"                             # downstream can proceed without escalation
-    elif len(identifying) > 1:                          # the same identifying number against several items
-        status = "multiple_matches"                     # genuine duplication or a designation that escaped the guards
-    elif historical and not identifying:                # only retired references carry this number
-        status = "historical_only"                      # the caller is quoting a number that is no longer current
+    distinct_items = {r["NIIN"] for r in identifying}   # the count that matters: items, not reference rows
+
+    if len(distinct_items) == 1:                        # one item, however many references point at it
+        status = "resolved"                             # two CAGE codes on the same part is not ambiguity
+    elif len(distinct_items) > 1:                       # the number genuinely identifies more than one item
+        status = "multiple_matches"                     # only this warrants asking a person
+    elif historical:                                    # only retired references carry this number
+        status = "historical_only"                      # the caller is quoting a number no longer current
     else:                                               # everything that remains is insufficient to identify an item
-        status = "ambiguous"                            # the agent must gather attributes or escalate
+        status = "ambiguous"                            # the agent must gather attributes or escalate                          # the agent must gather attributes or escalate
 
     return {"query": part_number, "normalised": pn, "status": status,
             "identifying_matches": identifying,         # kept separate so the caller need not re-derive the classification
             "historical_matches": historical,
             "weak_matches": weak}
 
-
 @mcp.tool()
 def get_part(niin: str) -> dict:
-    """Return the master record and all recorded attributes for one item."""
+    """Return the master record and all recorded attributes for one item.
+
+    Three possible statuses: 'found' (fully indexed), 'out_of_scope' (exists
+    in the federal catalogue but outside the supply classes loaded here), or
+    'not_found' (no such item).
+    """
     master = q("""
         SELECT m.FSC, m.NIIN, m.INC, m.ITEM_NAME, m.END_ITEM_NAME, m.CANCELLED_NIIN,
                f.CRIT_CD, f.HMIC, f.LST_KWN_SOS
         FROM part_master m
         LEFT JOIN part_flags f ON m.NIIN = f.NIIN       -- flags are one row per item, so a LEFT JOIN cannot fan out
         WHERE m.NIIN = ?
-    """, [niin])                                        # a single master row, or none
+    """, [niin])                                        # a single master row from the indexed subset, or none
 
-    if not master:                                      # an unknown NIIN is a caller error worth naming explicitly
-        return {"niin": niin, "status": "not_found"}
+    if not master:                                      # not in the subset: check the full catalogue before giving up
+        outside = q("""
+            SELECT FSC, NIIN, ITEM_NAME
+            FROM part_master_full
+            WHERE NIIN = ?
+        """, [niin])                                    # the three-column index covering all 17M items
+
+        if outside:                                     # the item is real, just not indexed in detail here
+            return {"niin": niin,
+                    "status": "out_of_scope",           # a scope statement, not a data gap
+                    "master": outside[0],               # FSC and item name are still available and still useful
+                    "attribute_count": 0,               # attributes were not loaded for this class
+                    "attributes": [],
+                    "procurable": None,                 # None, not False: unknown rather than denied
+                    "note": f"Item exists in the federal catalogue under FSC {outside[0]['FSC']}, "
+                            f"but this system indexes attributes and stock only for classes {INDEXED_CLASSES}."}
+
+        return {"niin": niin, "status": "not_found"}    # genuinely absent from the catalogue
 
     attrs = q("""
         SELECT REQUIREMENTS_STATEMENT AS attribute,
@@ -130,12 +175,12 @@ def find_equivalents(niin: str) -> dict:
                confidence_tier
         FROM edge_same_as
         WHERE niin_a = ? OR niin_b = ?
-        ORDER BY confidence_tier                        -- same_cage sorts before cross_cage alphabetically, which is the useful order
+        ORDER BY confidence_tier                        -- same_cage sorts before cross_cage, which is the useful order
     """, [niin, niin, niin])                            # the CASE collapses the undirected edge into "the other end"
 
     for r in rows:                                      # enrich each match with its item name, so the caller can sanity-check it
-        nm = q("SELECT ITEM_NAME, FSC FROM part_master WHERE NIIN = ?", [r["equivalent_niin"]])
-        r["item_name"] = nm[0]["ITEM_NAME"] if nm else None      # None rather than a guess when the item is outside the subset
+        nm = q("SELECT ITEM_NAME, FSC FROM part_master_full WHERE NIIN = ?", [r["equivalent_niin"]])
+        r["item_name"] = nm[0]["ITEM_NAME"] if nm else None      # the full index means this is almost always available now
         r["fsc"] = nm[0]["FSC"] if nm else None
 
     return {"niin": niin, "equivalent_count": len(rows), "equivalents": rows}
@@ -143,50 +188,70 @@ def find_equivalents(niin: str) -> dict:
 
 @mcp.tool()
 def walk_supersession(niin: str, max_hops: int = 6) -> dict:
-    """Follow the replacement chain from an item to its current successor.
+    """Follow replacement records from an item toward its current successor.
 
-    Chains can run several hops and can terminate on another cancelled item,
-    which is reported rather than hidden.
+    Supersession in FLIS is one-to-many: an item can carry several recorded
+    replacements, frequently with identical effective dates. Picking one and
+    presenting it as the answer would be arbitrary, so where several exist
+    this walks on only if exactly one is both indexed here and procurable.
+    Otherwise it stops and returns the options for a person to choose from.
     """
-    chain = []                                          # accumulates each hop in order
+    chain = []                                          # the hops actually followed, in order
     seen = {niin}                                       # guards against cycles in the cancellation data
     current = niin                                      # the item being resolved at this hop
+    branch = None                                       # set when a hop has several replacements and no single preferred one
 
     for _ in range(max_hops):                           # a hard bound, so a malformed chain cannot loop forever
-        nxt = q("""
+        options = q("""
             SELECT niin_to, replacement_fsc, effective_date, status_code
             FROM edge_superseded
             WHERE niin_from = ?
-            ORDER BY effective_date DESC                -- most recent decision wins where several exist
-            LIMIT 1
-        """, [current])                                 # one hop at a time, so each step is inspectable
+            ORDER BY effective_date DESC
+        """, [current])                                 # every recorded replacement, not just the first
 
-        if not nxt:                                     # no further replacement recorded: this is the end of the chain
+        if not options:                                 # no further replacement recorded: the end of the chain
             break
 
-        step = nxt[0]                                   # the single row returned
+        for o in options:                               # annotate each option so selection is by stated criteria
+            nm = q("SELECT ITEM_NAME, FSC FROM part_master_full WHERE NIIN = ?", [o["niin_to"]])
+            o["item_name"] = nm[0]["ITEM_NAME"] if nm else None          # available for any item, in or out of scope
+            o["in_scope"] = bool(q("SELECT 1 FROM part_master WHERE NIIN = ?", [o["niin_to"]]))
+            o["procurable"] = not bool(q("SELECT 1 FROM flag_not_procurable WHERE NIIN = ?", [o["niin_to"]]))
+
+        if len(options) == 1:                           # unambiguous: one recorded replacement
+            step = options[0]                           # follow it
+        else:                                           # several replacements: selection needs a stated rule
+            preferred = [o for o in options if o["in_scope"] and o["procurable"]]   # indexed here and orderable
+            if len(preferred) == 1:                     # exactly one option survives the rule
+                step = preferred[0]                     # follow it, and say why it was chosen
+                step["selection_note"] = (f"chosen from {len(options)} recorded replacements: the only one both "
+                                          f"indexed in this system and authorised for procurement")
+            else:                                       # zero or several survive: not ours to decide
+                branch = {"from": current,              # the item whose replacement is undecided
+                          "option_count": len(options),  # how many were recorded
+                          "options": options}            # all of them, annotated, for a person to choose from
+                break                                   # stop walking rather than pick arbitrarily
+
         if step["niin_to"] in seen:                     # a cycle, which does occur in real cancellation data
             step["note"] = "cycle detected, stopping"    # reported rather than silently truncated
             chain.append(step)
             break
 
-        nm = q("SELECT ITEM_NAME FROM part_master WHERE NIIN = ?", [step["niin_to"]])
-        step["item_name"] = nm[0]["ITEM_NAME"] if nm else None   # the successor may sit outside the three target classes
         chain.append(step)                              # record the hop
         seen.add(step["niin_to"])                       # mark it visited
         current = step["niin_to"]                       # continue from the successor
 
-    terminal_live = bool(chain) and not q(              # is the last item in the chain itself cancelled?
+    terminal_live = bool(chain) and not q(              # does the last item followed have further replacements?
         "SELECT 1 FROM edge_superseded WHERE niin_from = ?", [current]
     )
 
     return {"niin": niin,
             "hops": len(chain),
             "chain": chain,
-            "current_item": current if chain else niin,         # the answer the caller actually wants
+            "current_item": current if chain else niin,         # the item the caller should act on, if one was settled
             "terminates_live": terminal_live if chain else True,  # False means the successor is itself discontinued
+            "branch": branch,                           # None when the walk completed; populated when it could not
             "truncated": len(chain) == max_hops}        # flags that the chain may continue beyond the hop limit
-
 
 @mcp.tool()
 def check_stock(niin: str) -> dict:
@@ -229,5 +294,5 @@ def search_parts(text: str, limit: int = 20) -> dict:
             "note": "Lexical baseline only. Fails on classes where item names are not distinctive."}
 
 
-if __name__ == "__main__":                           # only runs when executed directly, not when imported by tests
-    mcp.run(transport="stdio")                       # stdio transport, which is what desktop clients expect
+if __name__ == "__main__":                              # only runs when executed directly, not when imported by tests
+    mcp.run(transport="stdio")                          # stdio transport, which is what desktop clients expect

@@ -27,6 +27,8 @@ from langgraph.graph import StateGraph, START, END       # the graph primitives
 from langgraph.checkpoint.memory import InMemorySaver    # durable-enough state for development; swap for Sqlite in production
 from langgraph.types import interrupt                    # pauses the run so a person can answer
 
+INDEXED = "4820, 3110, 5331"                            # the supply classes this system indexes in detail
+
 
 # ---------------------------------------------------------------------------
 # State. Everything the run accumulates, declared up front. This is the
@@ -50,6 +52,7 @@ class ResolveState(TypedDict, total=False):
     validation: dict                                    # deterministic checks and their results
     answer: Optional[str]                               # the composed response
     escalation_reason: Optional[str]                    # set when the run cannot safely conclude
+    paused: bool                                        # True when the run needed a human decision
 
     trace: list                                         # ordered log of every node and tool call
     tool_calls: int                                     # counted so cost and latency can be attributed
@@ -72,17 +75,31 @@ def _get_llm():                                         # lazy loader so the mod
 
 # ---------------------------------------------------------------------------
 # Node 1: parse. With a model, pull the part number and any attributes out of
-# free text. Without one, fall back to a token heuristic. The heuristic
-# requires a digit, because English words such as "need" and "part" would
-# otherwise win on length alone.
+# free text. Without one, fall back to a token heuristic that requires a
+# digit, because English words would otherwise win on length alone.
 # ---------------------------------------------------------------------------
+# Words that can out-length a real part number in a short request. Checked
+# as whole tokens rather than stripped as prefixes, which is what broke the
+# previous attempt: "Need part X" lost only "Need" and kept "part X".
+STOPWORDS = {"NEED", "PART", "PARTS", "FOR", "THE", "AND", "WITH", "PLEASE",
+             "URGENT", "SEND", "LOOKING", "REPLACEMENT", "SPARE", "ORDER"}
+
+
 def parse_request(state: ResolveState) -> dict:
+    if state.get("part_number"):                        # caller supplied it directly, so parsing is unnecessary
+        return {"described_attributes": state.get("described_attributes") or {},
+                "trace": _log(state, f"parse_request: supplied directly -> {state['part_number']}"),
+                "llm_calls": state.get("llm_calls", 0)} # no model call, and no heuristic either
+
     raw = state["raw_request"]                          # the requester's text
     llm = _get_llm()                                    # may be None
 
     if llm is None:                                     # deterministic fallback path
-        tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/]{2,}", raw)      # candidate part-number-shaped tokens
-        tokens = [t for t in tokens if any(c.isdigit() for c in t)]     # a part number contains a digit; prose words do not
+        tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/.]{2,}", raw)     # single tokens; dots included for numbers like 010.303.0072
+        tokens = [t.strip(".") for t in tokens]         # trailing sentence periods are not part of the number
+        tokens = [t for t in tokens
+                  if any(c.isdigit() for c in t)        # a part number contains a digit; prose words do not
+                  and t.upper() not in STOPWORDS]       # and is not a request word that happens to be long
         pn = max(tokens, key=len) if tokens else None   # longest remaining token is the usual heuristic
         return {"part_number": pn,
                 "described_attributes": {},             # no attribute extraction without a model
@@ -110,7 +127,6 @@ def parse_request(state: ResolveState) -> dict:
             "described_attributes": attrs,
             "trace": _log(state, f"parse_request: llm -> {pn}, {len(attrs)} attributes"),
             "llm_calls": state.get("llm_calls", 0) + 1} # one model call attributed to this node
-
 
 # ---------------------------------------------------------------------------
 # Node 2: resolve. Pure lookup against the identity rules. No model.
@@ -164,6 +180,17 @@ def enrich(state: ResolveState) -> dict:
                 "escalation_reason": "no item to enrich"}
 
     chain = tools.walk_supersession(niin)               # follow replacements to the current item
+    if chain.get("branch"):                             # several replacements recorded and no single preferred one
+        b = chain["branch"]                             # the undecided hop
+        opts = ", ".join(f"{o['niin_to']} ({'indexed' if o['in_scope'] else 'other class'}, "
+                         f"{'procurable' if o['procurable'] else 'not procurable'})" for o in b["options"][:6])
+        return {"chain": chain["chain"],                # whatever was followed before the branch
+                "current_niin": b["from"],              # the item the decision concerns
+                "escalation_reason": (f"item {b['from']} has {b['option_count']} recorded replacements and no single "
+                                      f"preferred one: {opts}. A person must choose."),
+                "trace": _log(state, f"enrich: branch at {b['from']} with {b['option_count']} options - cannot decide"),
+                "tool_calls": state.get("tool_calls", 0) + 1}
+
     current = chain["current_item"]                     # what the requester should actually order
     equivalents = tools.find_equivalents(current)       # other stock numbers for the same physical item
     stock = tools.check_stock(current)                  # simulated inventory for it
@@ -207,6 +234,7 @@ def disambiguate(state: ResolveState) -> dict:
         })                                              # on resume, interrupt() returns whatever the caller passed back
         return {"current_niin": choice,                 # the human's answer becomes the resolution
                 "candidates": [c for c in cands if c["NIIN"] == choice],      # narrow so downstream agrees with the choice
+                "paused": True,                         # recorded so the harness can assert that a pause happened
                 "trace": _log(state, f"disambiguate: escalated to human -> {choice}"),
                 "tool_calls": state.get("tool_calls", 0) + len(enriched)}
 
@@ -231,12 +259,14 @@ def disambiguate(state: ResolveState) -> dict:
         })
         return {"current_niin": choice,
                 "candidates": [c for c in cands if c["NIIN"] == choice],
+                "paused": True,                         # a pause still occurred, just after a model attempt
                 "trace": _log(state, f"disambiguate: model uncertain -> human chose {choice}"),
                 "llm_calls": state.get("llm_calls", 0) + 1,
                 "tool_calls": state.get("tool_calls", 0) + len(enriched)}
 
     return {"candidates": [c for c in cands if c["NIIN"] == reply],      # narrow to the chosen item
             "current_niin": reply,
+            "paused": False,                            # the model settled it without human input
             "trace": _log(state, f"disambiguate: model selected {reply}"),
             "llm_calls": state.get("llm_calls", 0) + 1,
             "tool_calls": state.get("tool_calls", 0) + len(enriched)}
@@ -246,6 +276,11 @@ def disambiguate(state: ResolveState) -> dict:
 # Node 5: validate. Entirely deterministic. Every claim the answer will make
 # is checked against a tool return here, so the composer cannot assert
 # anything the data does not support.
+#
+# Out-of-scope is distinguished from non-existent. Collapsing the two would
+# report a subsetting decision as a data gap, and would also let a default
+# False on 'procurable' become a false claim about an item nothing is known
+# about.
 # ---------------------------------------------------------------------------
 def validate(state: ResolveState) -> dict:
     niin = state.get("current_niin")                    # the item the answer will name
@@ -255,16 +290,30 @@ def validate(state: ResolveState) -> dict:
         return {"validation": {"item_identified": False},
                 "escalation_reason": "no item identified",
                 "trace": _log(state, "validate: no item to validate")}
-
+    
+    if state.get("escalation_reason"):                  # enrich already decided this cannot be concluded
+        return {"validation": {"branch_unresolved": True},
+                "escalation_reason": state["escalation_reason"],          # preserve the reason enrich set
+                "trace": _log(state, "validate: skipped, enrich escalated")}
+    
     part = tools.get_part(niin)                         # the authoritative record for the named item
-    in_scope = part.get("status") == "found"            # absent means outside the loaded supply classes, not non-existent
-    checks["item_in_scope"] = in_scope                  # named honestly: this is a scope question, not an existence one
+    status = part.get("status")                         # 'found', 'out_of_scope' or 'not_found'
+    checks["item_in_scope"] = status == "found"         # only a fully indexed item can be checked further
 
-    if not in_scope:                                    # nothing further can be checked, and nothing may be asserted
+    if status == "out_of_scope":                        # real item, outside the indexed classes
+        m = part.get("master", {})                      # the three-column record still gives name and class
+        name = m.get("ITEM_NAME") or "no approved item name recorded"
         return {"validation": checks,
-                "escalation_reason": (f"replacement item {niin} lies outside the supply classes loaded in this "
-                                      f"system (4820, 3110, 5331). Look it up in the full catalogue."),
-                "trace": _log(state, f"validate: {niin} out of scope - cannot verify"),
+                "escalation_reason": (f"replacement item {niin} is {name} (FSC {m.get('FSC')}), which exists in the "
+                                      f"federal catalogue but outside the classes this system indexes ({INDEXED}). "
+                                      f"Attributes and stock are not available for it."),
+                "trace": _log(state, f"validate: {niin} out of scope (FSC {m.get('FSC')}) - cannot verify"),
+                "tool_calls": state.get("tool_calls", 0) + 1}
+
+    if status != "found":                               # genuinely absent from the catalogue
+        return {"validation": checks,
+                "escalation_reason": f"item {niin} does not exist in the federal catalogue",
+                "trace": _log(state, f"validate: {niin} not found in catalogue"),
                 "tool_calls": state.get("tool_calls", 0) + 1}
 
     checks["procurable"] = part.get("procurable", False)                # not item-reduced out of procurement
@@ -280,7 +329,8 @@ def validate(state: ResolveState) -> dict:
     blocking = [k for k in ("item_in_scope", "procurable") if not checks.get(k, False)]   # only these two stop an answer
 
     return {"validation": checks,
-            "escalation_reason": f"failed checks: {', '.join(blocking)}" if blocking else None,
+            "escalation_reason": (f"item {niin} is recorded as not authorised for procurement"
+                                  if "procurable" in blocking else None),
             "trace": _log(state, f"validate: {sum(1 for v in checks.values() if v)}/{len(checks)} checks passed"
                                  + (f" - BLOCKING: {blocking}" if blocking else "")),
             "tool_calls": state.get("tool_calls", 0) + 2}
@@ -315,7 +365,7 @@ def compose_answer(state: ResolveState) -> dict:
                      f"for it - use the NIIN or a current part number in future requests.")
     else:                                               # both the number and the item are current
         lines.append(f"{label}. This is the current item.")
-        
+
     if equivalents:                                     # duplicates matter because stock may sit under the other number
         strong = [e for e in equivalents if e["confidence_tier"] == "same_cage"]
         if strong:                                      # only the high-confidence tier is stated as fact
