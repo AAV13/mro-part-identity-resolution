@@ -2,7 +2,7 @@
 
 Given a part number from a maintenance request, determine whether it is current,
 which catalogue item it actually refers to, what replaced it if it has been
-superseded, and whether it can still be procured — checking every claim against
+superseded, and whether it can still be procured; checking every claim against
 recorded data and escalating to a person when the evidence does not support a
 conclusion.
 
@@ -20,7 +20,7 @@ system runs on:
 
 | Finding | Figure |
 |---|---|
-| Items with no approved item name — the field literally reads `UNKNOWN` | **9,007,325 (52.8%)** |
+| Items with no approved item name; the field literally reads `UNKNOWN` | **9,007,325 (52.8%)** |
 | Part numbers that are no longer the current reference for their item | **312,682 of 818,513 (38%)** |
 | Part numbers the catalogue itself flags as unable to identify an item | **48,254 pairs** |
 
@@ -66,7 +66,7 @@ at the bottom.**
 | `edge_superseded` | 39,471 | Cancelled NIIN — replacements with effective dates |
 | `ref_codes` | 36,497 | P_HELP — the code dictionary |
 
-### Simulated — generated, and labelled as such in every response
+### Simulated - generated, and labelled as such in every response
 
 | Table | Rows | Note |
 |---|---|---|
@@ -74,7 +74,7 @@ at the bottom.**
 | `sim_stocked_part` | 3,594 | Seeded so every failure mode appears in stock |
 | `sim_inventory` | 5,850 | Quantities, bins, lead times |
 
-No public source publishes inventory or consumption history — that is proprietary
+No public source publishes inventory or consumption history, that is proprietary
 by definition. Every simulated table carries a `sim_` prefix so the boundary is
 visible in any query, and `check_stock` returns `"data_source": "SIMULATED"` on
 every call so provenance travels with the data into the answer.
@@ -86,8 +86,8 @@ measure nothing.
 
 Attributes and inventory are indexed for 469,484 of 17,046,108 items (2.8%).
 Supersession chains frequently point outside that subset. The system reports this
-explicitly — *"replacement item X is GASKET (FSC 5330), which exists in the
-federal catalogue but outside the classes this system indexes"* — rather than
+explicitly; *"replacement item X is GASKET (FSC 5330), which exists in the
+federal catalogue but outside the classes this system indexes"*, rather than
 reporting an unknown item.
 
 ---
