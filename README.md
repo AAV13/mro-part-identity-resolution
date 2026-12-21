@@ -1,295 +1,276 @@
-# MRO Part-Identity Resolution
+# MRO Part Identity Resolution
 
-Given a part number from a maintenance request, determine whether it is current,
-which catalogue item it actually refers to, what replaced it if it has been
-superseded, and whether it can still be procured; checking every claim against
-recorded data and escalating to a person when the evidence does not support a
-conclusion.
+An agentic system that answers a maintenance planner's question — *"can I still buy
+this part, and if not, what replaces it?"* — against a real defence logistics
+catalogue of 17 million catalogued items.
 
-Built on the US Defense Logistics Agency's public FLIS catalogue: 17,046,108 real
-items, with identity decided by the Federal Catalog System's own published
-reference-number semantics rather than by string similarity.
+The system resolves a quoted part number to a catalogue item, detects when that
+number is historical or the item has been superseded, walks the supersession chain
+to something currently procurable, and escalates to a human when the catalogue
+genuinely does not settle the question. It is built on a deterministic-first
+architecture: rules decide what rules can decide, a language model is called only
+on the residue, and a person is interrupted when neither is sufficient.
 
 ---
 
 ## The problem
 
-Industrial maintenance organisations hold tens of thousands of spare parts whose
-records are, almost universally, a mess. Three facts from the catalogue this
-system runs on:
+Industrial maintenance teams hold spare parts under vendor part numbers. The same
+physical item is catalogued under many such numbers, numbers get retired, and items
+get superseded — often by several replacements at once. A planner holding a part
+number from a ten-year-old drawing has no cheap way to know whether it is still
+current.
+
+The public catalogue used here makes that concrete:
 
 | Finding | Figure |
 |---|---|
-| Items with no approved item name; the field literally reads `UNKNOWN` | **9,007,325 (52.8%)** |
-| Part numbers that are no longer the current reference for their item | **312,682 of 818,513 (38%)** |
-| Part numbers the catalogue itself flags as unable to identify an item | **48,254 pairs** |
+| Catalogued items (NIINs) | 17,046,108 |
+| Items with no approved item name | 9,007,325 (52.8%) |
+| Part numbers that identify more than one item | 21,808 |
+| Part numbers that are historical only | 312,682 (38% of part numbers in scope) |
 
-The consequence is familiar: you order a part that was discontinued two years
-ago, and you find out when a machine is already down. Or you buy something you
-already hold under a different stock number.
+The last row is the centre of the project. Within the three Federal Supply Classes
+indexed here, **38% of part numbers no longer identify a currently-approved item.**
+A planner quoting one of them is quoting a dead reference.
 
-The hard question is not *where do I buy this*. It is **"is this number still
-valid, and what does it actually refer to?"**
+### A hypothesis that did not survive
 
-### Why string matching fails
+The project began on the assumption that the catalogue would be full of duplicate
+items — the same part catalogued twice under different numbers. It is not. Of 6,924
+apparent duplicates, only **507** survived the identity rules as high-confidence
+same-item pairs: roughly **0.1%**. The agency's own item-reduction programme works.
 
-This system indexes three Federal Supply Classes, chosen because they represent
-three genuinely different matching regimes:
-
-| FSC | Family | Items | Why this class |
-|---|---|---|---|
-| 4820 | Valves, nonpowered | 272,294 | 5,775 distinct item names — text-rich, descriptive |
-| 3110 | Bearings, antifriction | 137,879 | Dimensional matching: bore, OD, width, tolerance class |
-| 5331 | O-rings | 59,311 | **93 distinct names across 59,311 items** |
-
-That last row is the point. Fifty-nine thousand items sharing ninety-three names
-means description similarity provably cannot separate them — only recorded
-characteristics can. A system that works on valves and fails on O-rings has not
-solved the problem.
+That result moved the project's centre from deduplication to obsolescence and
+currency, which is where the real signal was. It is recorded here rather than
+quietly dropped because a negative finding that redirects a project is a finding.
 
 ---
 
 ## Data provenance
 
-**This matters more than anything else in the README, so it is here rather than
-at the bottom.**
+This matters more than anything else in the repository, so it is stated plainly.
 
-### Real — US Federal Logistics Information System (PUB LOG, public release)
+**Real data — US Defense Logistics Agency PUB LOG / FLIS public extract.** Item
+identification, decoded characteristics, part-number cross-references with
+documented semantics, supersession records with dates, and Federal Supply Class
+assignment. Nothing in the identity, attribute, or supersession layers is invented.
 
-| Table | Rows | Source segment |
+**Simulated data — the operational layer only.** No public dataset carries plant
+inventory, consumption, or demand history, so plants, stock levels, and on-hand
+quantities are generated. Every simulated table carries a `sim_` prefix, every tool
+that reads one labels its output `SIMULATED`, and the composed answer says so to the
+user. The system never presents a simulated stock figure as a real one.
+
+The distinction, in plain terms: the catalogue is a **reference book** and it is
+real; the stock figures are a **logbook** and they are not.
+
+### Scope
+
+Three Federal Supply Classes were indexed, chosen for attribute coverage:
+
+| FSC | Class | Items in scope |
 |---|---|---|
-| `part_master` | 469,484 | Identification — FSC, NIIN, item name, cancellation |
-| `part_master_full` | 17,046,108 | Identification — three-column index over the whole catalogue |
-| `part_characteristics` | 1,233,373 | Characteristics — decoded attribute/value pairs |
-| `part_reference` | 819,414 | Reference — part number, CAGE code, reference codes |
-| `part_flags` | 469,484 | Identification — criticality, hazmat, source of supply |
-| `edge_superseded` | 39,471 | Cancelled NIIN — replacements with effective dates |
-| `ref_codes` | 36,497 | P_HELP — the code dictionary |
+| 4820 | Valves, nonpowered | 272,294 |
+| 3110 | Bearings, antifriction | 137,879 |
+| 5331 | O-rings, gaskets, packings | 59,311 |
 
-### Simulated - generated, and labelled as such in every response
-
-| Table | Rows | Note |
-|---|---|---|
-| `sim_plant` | 3 | Three sites |
-| `sim_stocked_part` | 3,594 | Seeded so every failure mode appears in stock |
-| `sim_inventory` | 5,850 | Quantities, bins, lead times |
-
-No public source publishes inventory or consumption history, that is proprietary
-by definition. Every simulated table carries a `sim_` prefix so the boundary is
-visible in any query, and `check_stock` returns `"data_source": "SIMULATED"` on
-every call so provenance travels with the data into the answer.
-
-**No demand forecasting layer was built.** Forecasting invented demand would
-measure nothing.
-
-### Scope boundary
-
-Attributes and inventory are indexed for 469,484 of 17,046,108 items (2.8%).
-Supersession chains frequently point outside that subset. The system reports this
-explicitly; *"replacement item X is GASKET (FSC 5330), which exists in the
-federal catalogue but outside the classes this system indexes"*, rather than
-reporting an unknown item.
+Loaded tables: 469,484 master records, 1,233,373 decoded attributes, 819,414
+part-number references, 39,471 supersession records. A three-column index over all
+17,046,108 items is loaded separately so that supersession chains leaving the
+indexed classes can still be named rather than reported as missing.
 
 ---
 
-## How identity is decided
+## Identity rules
 
-Not by a tuned similarity threshold. By the reference-number semantics the
-Federal Catalog System publishes, decoded from the catalogue's own dictionary:
+Part-number equivalence is decided by FLIS reference codes, not by string
+similarity. The codes were decoded against the catalogue's own dictionary:
 
-| Rule | Condition | Source definition |
+| Code | Meaning | Treatment |
 |---|---|---|
-| **Same item** | `RNVC = 2` and `RNCC ∈ {3,5,2,1,8}` | RNCC 5: *"represents the same item of production or supply to which the NSN has been assigned"* |
-| **Ambiguous** | `RNVC = 1` | *"does not identify an item of production without the use of additional information"* |
-| **Historical** | `RNVC = 9` or `RNCC = E` | *"was the design control reference… now inactive, superseded, cancelled, obsolete or discontinued"* |
-| **Excluded** | `RNCC ∈ {C,D,7,4,6,A}` | RNCC D: *"will not be used in item-of-supply determination"*. RNCC 7: *"not item identifying"* |
+| RNCC 3 | Design control reference — the primary number | Identifying |
+| RNCC 5 | Secondary reference — represents the same item | Identifying |
+| RNCC C | Advisory — not part of the item-of-supply concept | Not identifying |
+| RNCC D | Drawing number — not used in item-of-supply determination | Not identifying |
+| RNVC 2 | An item-identifying number | Identifying |
+| RNVC 1 | Does not identify without additional information | Not identifying |
+| RNVC 9 | Was the design control reference | Historical |
 
-Three classes of false positive were found by inspecting the largest clusters and
-excluded by a rule each:
+Three classes of false positive were found and excluded, each costing real edges:
 
-1. **Descriptive text in part-number fields.** `NSNSPECIFICV22AE1107CENGINE`
-   generated 351 spurious edges — 5% of the initial graph — from one string.
-2. **Industry type designations.** `5207`, `6306`, `1305` — SKF's 6306 and FAG's
-   6306 are different stock items sharing a designation.
-3. **Specification numbers.** 183 numbers covering families of parts rather than
-   single items, retained as a separate relationship type.
+1. **Descriptive text in part-number fields.** A single value of
+   `NSNSPECIFICV22AE1107CENGINE` produced 351 spurious equivalence edges.
+2. **Short pure-numeric bearing designations.** `5207` and `6306` are size
+   designations shared across manufacturers, not identities.
+3. **Specification numbers covering families.** A spec number names a family of
+   items, not one item; any number appearing against more than 20 items is treated
+   as a specification rather than an identity.
 
-Surviving equivalences are tiered by owning organisation, because a manufacturer
-part number belongs to one company:
+Resulting edges: 3,236 same-as (507 same-CAGE, 2,729 cross-CAGE), 48,254 ambiguous,
+39,471 superseded, 312,682 historical-only part numbers, 3,560 not-procurable.
 
-| Tier | Edges | Interpretation |
-|---|---|---|
-| `same_cage` | 507 | Same company, same number, two stock numbers — a real duplicate |
-| `cross_cage` | 2,729 | Different companies — likely a shared designation; reported as unverified |
+Cluster sizes after the guards: 3,264 items linked to one other, 666 to two, 295 to
+three-to-five, 100 to six-to-twenty, and **none above twenty** — the signature of
+rules that are no longer collapsing unrelated items together.
 
-**6,924 apparent duplicates → 507 high-confidence. A 0.1% duplicate rate**, which
-confirms that DLA's item-reduction process works as designed. The finding
-contradicted the project's starting hypothesis.
+**One code is deliberately unused.** `CRIT_CD` has no entry in the catalogue's own
+dictionary. Its values are usable as a feature but cannot justify a rule, so no rule
+reads it.
 
 ---
 
 ## Architecture
 
-Deterministic core, model at the edges. **The model never decides identity and
-never produces a number.**
-
 ```
-request
-   ↓
-parse ─────────────── model (free text only) or token heuristic
-   ↓
-resolve ───────────── SQL: reference-number rules
-   ↓
-   ├── resolved / historical ──→ enrich
-   ├── ambiguous / multiple ───→ disambiguate ──→ enrich
-   └── not found / spec ───────→ escalate
-                                    ↑
-enrich ────────────── SQL: supersession, equivalents, stock
-   ↓
-validate ──────────── SQL: existence, scope, procurability, grounding
-   ↓
-   ├── pass ──→ compose ──→ END
-   └── fail ──→ escalate ──→ END
+request text
+     |
+   parse  ──── catalogue-oracle span matching; model fallback only if no span resolves
+     |
+  resolve  ─── reference codes decide: resolved / multiple / historical / ambiguous
+     |
+     ├── multiple ──> disambiguate ── tier 0: deterministic attribute match
+     |                              ── tier 1: language model comparison
+     |                              ── tier 2: interrupt(), a human decides
+     |
+   enrich  ──── supersession walk, equivalents, stock (simulated)
+     |
+  validate  ─── six checks; two of them block
+     |
+     ├── fail ──> escalate (named reason)
+     └── pass ──> compose answer
 ```
 
-Implemented as a LangGraph `StateGraph` with typed state, checkpointing, and
-`interrupt()` for human decisions — a run pauses on an uncertain equivalence and
-resumes from that exact checkpoint once a person answers.
+Built as a LangGraph `StateGraph` with typed state, conditional edges, and
+`InMemorySaver` checkpointing. The human pause is a real `interrupt()` — the graph
+suspends, the decision is surfaced with all candidates and their recorded
+attributes, and `Command(resume=...)` continues the same run.
 
-Tools are exposed through an **MCP server** (`mro_mcp_server.py`, six read-only
-tools), so the same catalogue is callable from any MCP client. Nothing writes.
+Catalogue access is an MCP server exposing six read-only tools: `resolve_part_number`,
+`get_part`, `find_equivalents`, `walk_supersession`, `check_stock`, `search_parts`.
+Read-only is enforced at the connection, not by convention.
 
-### Where the model is used, and where it is not
+### Why deterministic-first
 
-| Task | Handled by |
-|---|---|
-| Deciding whether two part numbers mean the same item | **SQL** — published reference codes |
-| Comparing dimensions and pressure ratings | **SQL** — arithmetic |
-| Walking supersession chains | **SQL** — recursive lookup with cycle detection |
-| Checking procurability, existence, scope | **SQL** — deterministic validator |
-| Reading a part number out of free-form prose | Model |
-| Weighing recorded attributes against a requester's description | Model |
+Three tiers, cheapest first. The deterministic tier matches recorded attribute
+values against the request text — order-insensitive, two-token minimum — and costs
+no model call. Measured over 65 decisions it resolved correctly in all but three
+cases: **5% error, reproduced across two independent runs.**
+
+The model tier is called only when no rule fires. The human tier is reached only
+when neither rule nor model commits.
+
+Consequence, measured on the 55-case harness: **0.0 model calls per request** across
+the evaluation set. The model is a residue handler, not the engine.
 
 ---
 
 ## Evaluation
 
-55 cases across 11 populations, with expected outcomes **derived from the
-catalogue rather than hand-written**. Case selection is hash-ordered, so a score
-change between runs is a regression rather than sampling noise.
+`scripts/eval_harness.py` — 55 cases across 11 populations, with expectations
+derived from the catalogue rather than written by hand:
 
-```
-population                   n  terminal   pause  ground  phrase   tools   llm
-fabricated                   5      5/5    5/5    5/5    5/5     1.0   0.0
-spec_number                  5      5/5    5/5    5/5    5/5     1.0   0.0
-clean_resolve                5      5/5    5/5    5/5    5/5     7.0   0.0
-superseded_in_scope          5      5/5    5/5    5/5    5/5     7.0   0.0
-superseded_out_of_scope      5      5/5    5/5    5/5    5/5     5.0   0.0
-supersession_branch          5      5/5    5/5    5/5    5/5     2.0   0.0
-ambiguous                    5      5/5    5/5    5/5    5/5     8.0   0.0
-duplicate                    5      5/5    5/5    5/5    5/5     9.4   0.0
-not_procurable               5      5/5    5/5    5/5    5/5     6.0   0.0
-no_attributes                5      5/5    5/5    5/5    5/5     7.0   0.0
-parse_prose                  5      5/5    5/5    5/5    5/5     7.0   0.0
-TOTAL                       55    55/55  55/55  55/55  55/55     5.5   0.0
-```
+| Dimension | Result |
+|---|---|
+| Terminal state correct | 55 / 55 |
+| Pause correctness (paused exactly when it should) | 55 / 55 |
+| Grounding (no claim absent from the source) | 55 / 55 |
+| Required phrase present | 55 / 55 |
+| Tool calls per request | 5.5 |
+| Model calls per request | 0.0 |
 
-Four scored dimensions:
+Populations: fabricated numbers, specification numbers, clean resolution,
+supersession in and out of scope, branching supersession, ambiguous numbers,
+duplicates, not-procurable items, items with no attributes, and prose requests.
 
-- **terminal** — did the run end where the catalogue says it should
-- **pause** — did it stop for a person *exactly* when it should have. Pausing
-  unnecessarily counts as a failure, since needless interruption is the cost a
-  system like this is supposed to avoid
-- **grounding** — every NIIN quoted in an answer must be one the run actually
-  retrieved. A nine-digit number appearing in output that was never fetched is a
-  fabrication
-- **cost** — tool and model calls per case
+### What the evaluation found
 
-**Headline: 55/55 at 0.0 model calls.** The reference-number rules and the
-deterministic validator handle every case in the suite. The model is reserved for
-the two tasks that are genuinely linguistic.
+The harness exists to find bugs, and it found four that code review had not.
 
----
-
-## What the evaluation found
-
-The harness exists to find defects, and it found four real ones:
-
-1. **Supersession was modelled as a chain when it is a branching set.** Items
-   carry up to **ten** recorded replacements, frequently with identical effective
-   dates. The walker was silently picking one and presenting it as the answer. It
-   now follows a branch only when exactly one option is both indexed and
-   procurable, and otherwise escalates with every option listed.
+1. **Supersession was modelled as a chain when the catalogue records a branching
+   set.** Items carry up to ten replacements with identical dates. The walker was
+   silently picking one. It now fetches all replacements per hop, annotates each
+   with scope and procurability, follows only when exactly one is both, and
+   otherwise returns a branch with every option and stops.
 
 2. **The resolver and the edge builder used different identity rules.** The tool
-   judged on `RNVC` alone while the edge builder also required an approved
-   `RNCC`. Two components disagreeing about the same concept.
+   judged on RNVC alone while the builder also required an approved RNCC. The same
+   part number could be identifying in one layer and not the other.
 
-3. **Reference rows were counted instead of distinct items.** Two manufacturer
-   references to the same part read as two parts, so the system interrupted a
-   person to disambiguate an item from itself.
+3. **Reference rows were counted instead of distinct items.** Two CAGE references to
+   one item read as two items, which interrupted a human to disambiguate an item
+   from itself.
 
-4. **Out-of-scope was conflated with non-existent**, which let a default `False`
-   become a false claim that an item was not procurable when nothing was known
-   about it either way.
+4. **Out-of-scope was conflated with not-found.** A default of `False` on
+   `procurable` became a confident false claim about an item the system had never
+   indexed. The two are now distinct statuses, and an out-of-scope item is named
+   with its item name and class rather than denied.
 
-Two of my own test expectations were also wrong — about multi-hop chains, and
-about what "ambiguous" means when an identifying record sits alongside a weak
-one. Both corrected against the data.
+A fifth was found in the model tier: **the model fabricated five attributes from a
+request that stated none**, which diverted control flow away from a human pause.
+Fixed with an explicit prompt constraint plus a grounding check that drops any
+value not present in the source text.
+
+### A measurement that was wrong
+
+An earlier run of the attribute-discrimination test reported 97% accuracy on the
+deterministic tier. That figure was an artifact and is retracted.
+
+The test constructed each request by pasting the catalogue's recorded attribute
+value **verbatim** into the request text. The matcher was therefore finding a string
+the test itself had inserted. Fixed by paraphrasing — reversing token order — so the
+matcher has to survive wording it has not seen. The real figure is the 5% error
+above.
+
+A conclusion drawn from that run — that the language model was the weakest
+component — is retracted with it, because the comparison was against a matcher
+measured on rigged inputs.
+
+This is recorded rather than deleted because the error is the most instructive thing
+in the repository.
 
 ---
 
 ## Known limitations
 
-Stated plainly, because a reviewer will find them anyway:
-
-- **The model path has been written but not executed.** `parse_request` and
-  `disambiguate` contain model code that has never run; all results above are
-  from the deterministic path. The three-arm cost benchmark (rules-only /
-  all-LLM / hybrid) is therefore incomplete — only the hybrid arm has numbers.
-- **No hybrid retrieval layer.** `search_parts` is a labelled lexical baseline
-  that fails by construction on FSC 5331. Dense and reranked retrieval over
-  characteristics is designed but not built.
-- **The fallback parser cannot handle part numbers containing spaces** —
-  `32813 143 1/2XR PC 3 3.00IN` is one real item. Separating prose from a
-  space-containing part number is the model's job, and the harness scores parsing
-  separately so this limitation is visible rather than hidden.
-- **Inventory is simulated.** See provenance above.
-- **Criticality codes are undecoded.** `CRIT_CD` is populated on 44% of items but
-  has no entry in the catalogue's code dictionary, so it can serve as a model
-  feature but cannot drive a rule.
-- **Observability is an in-state trace**, not an external tracing backend.
+- **The operational layer is simulated.** Plants, inventory, and on-hand quantities
+  are generated. Labelled throughout, but not real.
+- **Three Federal Supply Classes of 643.** The rules are general; the index is not.
+- **`CRIT_CD` is undecoded** and therefore unused.
+- **52.8% of the catalogue has no approved item name.** The system says so rather
+  than guessing a name.
+- **Cross-CAGE equivalence is stated as possible, not certain.** Only same-CAGE
+  pairs are asserted as fact.
+- **The deterministic tier requires a two-token attribute match**, so single-word
+  attribute values always fall through to the model or a human.
+- **Model-tier accuracy is not yet measured at scale.** Free-tier quota limits made
+  repeated hundred-case runs impractical; the tier is exercised and proven to
+  function, but its error rate is not established.
 
 ---
 
 ## Running it
 
 ```bash
-python -m venv .venv && .venv/Scripts/activate     # Python 3.12
+python -m venv .venv && .venv\Scripts\activate       # Python 3.12
 pip install -r requirements.txt
 
-# FLIS extracts from the DLA FOIA Reading Room go in data/raw/flis/
-python scripts/build_subset.py          # filter to the three target classes
-python scripts/build_master_full.py     # full-catalogue index
-python scripts/build_edges.py           # identity rules and derived edges
-python scripts/build_sim_layer.py       # simulated plants and inventory
+python scripts/build_subset.py                       # load the indexed classes
+python scripts/build_master_full.py                  # three-column index over all items
+python scripts/build_edges.py                        # derive identity edges
+python scripts/build_sim_layer.py                    # generate the simulated operational layer
 
-python scripts/run_resolver.py          # eight illustrative cases
-python scripts/eval_harness.py          # the scored suite
+python scripts/eval_harness.py                       # 55-case evaluation
+python scripts/test_attribute_cases.py               # deterministic-tier measurement
 ```
 
-FLIS data is not redistributed here. Download it from the
-[DLA PUB LOG FOIA Reading Room](https://www.dla.mil/Information-Operations/Services/Applications/PUB-LOG/):
-Identification, Characteristics, Reference, Management, H-Series.
+A `GOOGLE_API_KEY` enables the model tier. Without one the system still runs: it
+escalates to a human wherever a model would have been called.
 
 ---
 
 ## Sources
 
-- Federal Logistics Information System (FLIS), Defense Logistics Agency — PUB LOG
-  public release
-- Reference number category and variation code definitions — `P_HELP` dictionary,
-  PUB LOG Identification extract
-- Ryabinin et al., *Automating Information Extraction and Retrieval for
-  Industrial Spare Parts Pooling* — arXiv:2606.03367, prior art for spare-parts
-  retrieval
+- US Defense Logistics Agency, PUB LOG / FLIS public data extract
+- FLIS Procedures Manual, DLM 4000.25 series — reference number category and
+  variation code semantics
