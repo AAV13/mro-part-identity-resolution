@@ -155,12 +155,10 @@ OUTPUT:
 
 ### One run, end to end
 
-The model tier is switched off for this transcript so it reproduces without an
-API key and without sampling variance. The pause shown is therefore the
-deterministic path: the reference codes identify two items, no recorded value
-appears in the request, and nothing is left to decide on. With the tier enabled
-the same case either reaches a commit or pauses with the model's own reason in
-place of the configuration note.
+The model tier is enabled. The run still reaches a person: the reference codes
+identify two items, no recorded value appears in the request, and extraction
+finds nothing the requester stated to compare against. One extraction call, no
+comparison call, and the reason shown is the system's own.
 
 ```text
 $ python scripts/demo_interrupt.py
@@ -169,7 +167,7 @@ REQUEST: line 3 is down, need part 077960199, please order
 
 --- RUN SUSPENDED ---
 QUESTION: Which item does this request refer to?
-REASON:   no deterministic match; model tier disabled by configuration
+REASON:   no deterministic match and no attributes stated in the request
 CANDIDATES:
   008851346  VALVE,ANGLE  (14 attributes recorded)
       BONNET ATTACHMENT METHOD: THREADED
@@ -188,13 +186,13 @@ ANSWER:
 TRACE:
   parse_request: span match -> 077960199 (10 spans tested)
   resolve_identity: 077960199 -> multiple_matches
-  disambiguate: no tier could commit (no deterministic match; model tier disabled by configuration)
+  disambiguate: no attributes to match on
   human_choice: human chose 008851346
   enrich: 008851346 -> 011789609 (1 hops, 0 equivalents, 0 on hand)
   validate: 5/6 checks passed
   compose_answer: built from state
 
-tool calls: 10   model calls: 0
+tool calls: 10   model calls: 1
 ```
 
 A LangGraph `StateGraph` with typed state, conditional routers and
