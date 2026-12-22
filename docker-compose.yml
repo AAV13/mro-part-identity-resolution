@@ -1,0 +1,8 @@
+services:
+  mro:
+    build: .                                            # the Dockerfile beside this file
+    volumes:
+      - ./data:/app/data                                # raw extract in, built database out
+    environment:
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}              # optional: absent means the model tiers escalate
+    working_dir: /app                                   # scripts resolve data/ relative to here

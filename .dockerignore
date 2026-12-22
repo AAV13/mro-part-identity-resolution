@@ -1,0 +1,7 @@
+data/                                                   # 8.5 GB of raw extract; mounted, never copied
+.venv/                                                  # a host virtualenv is useless inside the image
+__pycache__/
+*.pyc
+.git/                                                   # history is not needed to run anything
+*.duckdb                                                # the built database is mounted with data/
+.env                                                    # never bake a key into an image layer
