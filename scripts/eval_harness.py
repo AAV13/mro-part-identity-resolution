@@ -13,7 +13,15 @@ parse_prose, so a parsing failure cannot be mistaken for a resolution
 failure. parse_prose exercises the parser on its own.
 
 Case selection is deterministic (hash ordering), so a change in score between
-runs is a real regression rather than sampling noise.
+runs is a real regression rather than sampling noise. That holds only while no
+model is called: the suite is scored at zero model calls per request, and a
+non-zero figure in the table means the deterministic path stopped covering a
+population.
+
+Every population is audited for its case count before the run. A population
+whose query returns nothing used to vanish from the report entirely, taking its
+cases out of the total without anything turning red - which is how a suite can
+quietly shrink from 55 cases to 50 and still print a clean pass.
 """
 
 import re                                               # to extract NIINs from composed answers for the grounding check
@@ -228,6 +236,41 @@ def niins_in_state(result):                             # the set of NIINs the r
     return {f for f in found if f}                      # drop any Nones that crept in
 
 
+# ---------------------------------------------------------------------------
+# Population audit. Each population above draws its cases from the catalogue,
+# and a query that returns nothing contributes no cases at all - the label then
+# never appears in the report, and the suite silently runs fewer cases than it
+# claims. The counts are checked here, before anything is executed, so a short
+# population is loud rather than invisible.
+# ---------------------------------------------------------------------------
+EXPECTED_POPULATIONS = ["fabricated", "spec_number", "clean_resolve",
+                        "superseded_in_scope", "superseded_out_of_scope",
+                        "supersession_branch", "ambiguous", "duplicate",
+                        "not_procurable", "no_attributes", "parse_prose"]
+
+drawn = {}                                              # label -> how many cases its query actually yielded
+for label, _value, _expect in populations:              # count what was built, not what was intended
+    drawn[label] = drawn.get(label, 0) + 1
+
+short = [(label, drawn.get(label, 0)) for label in EXPECTED_POPULATIONS      # declared order, so gaps are obvious
+         if drawn.get(label, 0) < PER_POPULATION]       # fewer cases than the suite is supposed to run
+
+print()
+print(f"populations: {len(drawn)} of {len(EXPECTED_POPULATIONS)}   "
+      f"cases: {len(populations)} of {PER_POPULATION * len(EXPECTED_POPULATIONS)}")
+
+if short:                                               # a shortfall changes what the score means
+    print()
+    print("!" * 92)                                     # deliberately hard to scroll past
+    print("POPULATION SHORTFALL - the suite is running fewer cases than it claims")
+    for label, count in short:                          # name each one and what it drew
+        print(f"  {label:<26} drew {count} of {PER_POPULATION}")
+    print()
+    print("A population draws zero when its catalogue query matches nothing. Check that")
+    print("query and the tables it reads before trusting the score below: a population")
+    print("that does not run cannot fail, and its absence is not a pass.")
+    print("!" * 92)
+
 rows = []                                               # one scored row per case
 for i, (label, value, expect) in enumerate(populations, start=1):        # deterministic order, so runs are comparable
     cfg = {"configurable": {"thread_id": f"eval-{i}"}}  # each case needs its own checkpoint thread
@@ -262,7 +305,12 @@ for i, (label, value, expect) in enumerate(populations, start=1):        # deter
     rows.append({"label": label, "case": i, "terminal_ok": ok_terminal, "pause_ok": ok_pause,
                  "ground_ok": ok_ground, "phrase_ok": ok_phrase,
                  "terminal": terminal, "paused": paused,
-                 "tools": result.get("tool_calls", 0), "llm": result.get("llm_calls", 0)})
+                 "tools": result.get("tool_calls", 0), "llm": result.get("llm_calls", 0),
+                 "request": initial["raw_request"],                  # kept so a failure can be read without a re-run
+                 "described": result.get("described_attributes"),    # what extraction believed the request stated
+                 "chosen": result.get("current_niin"),               # which item the run settled on
+                 "candidates": result.get("pending_candidates") or result.get("candidates"),
+                 "trace": result.get("trace") or []})                # the node-by-node record
 
 
 print()                                                 # spacing before the table
@@ -281,7 +329,7 @@ for label in dict.fromkeys(r["label"] for r in rows):   # dict.fromkeys preserve
           f"{sum(r['tools'] for r in grp)/n:>7.1f} "
           f"{sum(r['llm'] for r in grp)/n:>5.1f}")      # averages for cost, counts for correctness
 
-n = len(rows)                                           # total cases
+n = len(rows)                                           # total cases actually run
 print("=" * 92)                                         # bottom rule
 print(f"{'TOTAL':<26} {n:>3} "
       f"{sum(r['terminal_ok'] for r in rows):>6}/{n} "
@@ -289,11 +337,24 @@ print(f"{'TOTAL':<26} {n:>3} "
       f"{sum(r['ground_ok'] for r in rows):>4}/{n} "
       f"{sum(r['phrase_ok'] for r in rows):>4}/{n} "
       f"{sum(r['tools'] for r in rows)/n:>7.1f} "
-      f"{sum(r['llm'] for r in rows)/n:>5.1f}")
+      f"{sum(r['llm'] for r in rows)/n:>5.1f}")         # averages for cost, counts for correctness
 
 print()                                                 # spacing before the failure list
 fails = [r for r in rows if not (r["terminal_ok"] and r["pause_ok"] and r["ground_ok"] and r["phrase_ok"])]
 print(f"failing cases: {len(fails)}")                   # the number that matters most
-for r in fails:                                         # name each one so it can be investigated
+
+for r in fails:                                         # a summary line is not enough to diagnose a disagreement
     bad = [k for k in ("terminal_ok", "pause_ok", "ground_ok", "phrase_ok") if not r[k]]
-    print(f"  case {r['case']:>3}  {r['label']:<26} failed {bad}  (terminal={r['terminal']}, paused={r['paused']})")
+    print()                                             # separate each failure visually
+    print("-" * 92)                                     # rule above the detail block
+    print(f"case {r['case']}  {r['label']}  failed {bad}")
+    print(f"  request:   {r['request']!r}")             # exactly what the system was asked
+    print(f"  terminal:  {r['terminal']}   paused: {r['paused']}   llm calls: {r['llm']}")
+    print(f"  extracted: {r['described']!r}")           # the usual culprit when a tier commits it should not
+    print(f"  chose:     {r['chosen']}")                # which item it settled on
+    for c in (r["candidates"] or [])[:8]:               # the alternatives it chose between
+        niin = c.get("niin") or c.get("NIIN")           # enriched and raw candidates use different keys
+        attrs = c.get("attributes")                     # present only on enriched candidates
+        print(f"    - {niin}  {str(attrs)[:140] if attrs else ''}")   # truncated: some items carry 40+ attributes
+    for line in r["trace"]:                             # the node-by-node record, which names the deciding tier
+        print(f"    | {line}")
