@@ -1,49 +1,53 @@
 # MRO Part Identity Resolution
 
-An agentic system that answers a maintenance planner's question — *"can I still buy
-this part, and if not, what replaces it?"* — against a real defence logistics
-catalogue of 17 million catalogued items.
+An agentic system that answers a maintenance planner's question — *"can I still
+buy this part, and if not, what replaces it?"* — against a public defence
+logistics catalogue of 17 million catalogued items.
 
-The system resolves a quoted part number to a catalogue item, detects when that
-number is historical or the item has been superseded, walks the supersession chain
-to something currently procurable, and escalates to a human when the catalogue
-genuinely does not settle the question. It is built on a deterministic-first
-architecture: rules decide what rules can decide, a language model is called only
-on the residue, and a person is interrupted when neither is sufficient.
+The system resolves a quoted part number to a catalogue item, detects when the
+number is historical or the item has been superseded, walks the supersession
+record to something currently procurable, and stops to ask a person when the
+catalogue genuinely does not settle the question.
+
+It is built deterministic-first: rules decide what rules can decide, a language
+model is called only on the residue, and a person is interrupted when neither is
+sufficient. That ordering is not asserted here — it is measured, in a three-arm
+benchmark against the alternatives.
 
 ---
 
 ## The problem
 
-Industrial maintenance teams hold spare parts under vendor part numbers. The same
-physical item is catalogued under many such numbers, numbers get retired, and items
-get superseded — often by several replacements at once. A planner holding a part
+Maintenance teams hold spare parts under vendor part numbers. The same physical
+item is catalogued under many such numbers, numbers get retired, and items get
+superseded — often by several replacements at once. A planner holding a part
 number from a ten-year-old drawing has no cheap way to know whether it is still
 current.
 
-The public catalogue used here makes that concrete:
+The catalogue makes that concrete:
 
 | Finding | Figure |
 |---|---|
 | Catalogued items (NIINs) | 17,046,108 |
 | Items with no approved item name | 9,007,325 (52.8%) |
-| Part numbers that identify more than one item | 21,808 |
+| Part numbers identifying more than one item | 21,808 |
 | Part numbers that are historical only | 312,682 (38% of part numbers in scope) |
 
-The last row is the centre of the project. Within the three Federal Supply Classes
-indexed here, **38% of part numbers no longer identify a currently-approved item.**
-A planner quoting one of them is quoting a dead reference.
+That last row is the centre of the project. Within the three Federal Supply
+Classes indexed here, **38% of part numbers no longer identify a
+currently-approved item.** A planner quoting one is quoting a dead reference.
 
 ### A hypothesis that did not survive
 
-The project began on the assumption that the catalogue would be full of duplicate
-items — the same part catalogued twice under different numbers. It is not. Of 6,924
-apparent duplicates, only **507** survived the identity rules as high-confidence
-same-item pairs: roughly **0.1%**. The agency's own item-reduction programme works.
+The project began on the assumption that the catalogue would be full of
+duplicates — the same part catalogued twice under different numbers. It is not.
+Of 6,924 apparent duplicates, **507** survived the identity rules as
+high-confidence same-item pairs: roughly **0.1%**. The agency's own
+item-reduction programme works.
 
-That result moved the project's centre from deduplication to obsolescence and
-currency, which is where the real signal was. It is recorded here rather than
-quietly dropped because a negative finding that redirects a project is a finding.
+That moved the project's centre from deduplication to obsolescence and currency,
+which is where the signal actually was. It is recorded here rather than quietly
+dropped, because a negative finding that redirects a project is a finding.
 
 ---
 
@@ -51,23 +55,25 @@ quietly dropped because a negative finding that redirects a project is a finding
 
 This matters more than anything else in the repository, so it is stated plainly.
 
-**Real data — US Defense Logistics Agency PUB LOG / FLIS public extract.** Item
+**Real — US Defense Logistics Agency PUB LOG / FLIS public extract.** Item
 identification, decoded characteristics, part-number cross-references with
-documented semantics, supersession records with dates, and Federal Supply Class
-assignment. Nothing in the identity, attribute, or supersession layers is invented.
+documented semantics, supersession records with dates, Federal Supply Class
+assignment. Nothing in the identity, attribute or supersession layers is
+invented.
 
-**Simulated data — the operational layer only.** No public dataset carries plant
-inventory, consumption, or demand history, so plants, stock levels, and on-hand
-quantities are generated. Every simulated table carries a `sim_` prefix, every tool
-that reads one labels its output `SIMULATED`, and the composed answer says so to the
-user. The system never presents a simulated stock figure as a real one.
+**Simulated — the operational layer only.** No public dataset carries plant
+inventory, consumption or demand history, so plants, stock levels and on-hand
+quantities are generated. Every simulated table carries a `sim_` prefix, every
+tool that reads one labels its output `SIMULATED`, and the composed answer says
+so to the user. The system never presents a simulated stock figure as a real
+one.
 
-The distinction, in plain terms: the catalogue is a **reference book** and it is
-real; the stock figures are a **logbook** and they are not.
+In plain terms: the catalogue is a **reference book** and it is real; the stock
+figures are a **logbook** and they are not.
 
 ### Scope
 
-Three Federal Supply Classes were indexed, chosen for attribute coverage:
+Three Federal Supply Classes, chosen for attribute coverage:
 
 | FSC | Class | Items in scope |
 |---|---|---|
@@ -75,16 +81,16 @@ Three Federal Supply Classes were indexed, chosen for attribute coverage:
 | 3110 | Bearings, antifriction | 137,879 |
 | 5331 | O-rings, gaskets, packings | 59,311 |
 
-Loaded tables: 469,484 master records, 1,233,373 decoded attributes, 819,414
-part-number references, 39,471 supersession records. A three-column index over all
-17,046,108 items is loaded separately so that supersession chains leaving the
+Loaded: 469,484 master records, 1,233,373 decoded attributes, 819,414
+part-number references, 39,471 supersession records. A three-column index over
+all 17,046,108 items is loaded separately, so supersession chains leaving the
 indexed classes can still be named rather than reported as missing.
 
 ---
 
 ## Identity rules
 
-Part-number equivalence is decided by FLIS reference codes, not by string
+Part-number equivalence is decided by FLIS reference codes, not string
 similarity. The codes were decoded against the catalogue's own dictionary:
 
 | Code | Meaning | Treatment |
@@ -97,26 +103,28 @@ similarity. The codes were decoded against the catalogue's own dictionary:
 | RNVC 1 | Does not identify without additional information | Not identifying |
 | RNVC 9 | Was the design control reference | Historical |
 
-Three classes of false positive were found and excluded, each costing real edges:
+Three classes of false positive were found and excluded, each costing real
+edges:
 
 1. **Descriptive text in part-number fields.** A single value of
    `NSNSPECIFICV22AE1107CENGINE` produced 351 spurious equivalence edges.
 2. **Short pure-numeric bearing designations.** `5207` and `6306` are size
    designations shared across manufacturers, not identities.
-3. **Specification numbers covering families.** A spec number names a family of
-   items, not one item; any number appearing against more than 20 items is treated
-   as a specification rather than an identity.
+3. **Specification numbers covering families.** A spec number names a family,
+   not an item; any number appearing against more than 20 items is treated as a
+   specification rather than an identity.
 
-Resulting edges: 3,236 same-as (507 same-CAGE, 2,729 cross-CAGE), 48,254 ambiguous,
-39,471 superseded, 312,682 historical-only part numbers, 3,560 not-procurable.
+Resulting edges: 3,236 same-as (507 same-CAGE, 2,729 cross-CAGE), 48,254
+ambiguous, 39,471 superseded, 312,682 historical-only part numbers, 3,560
+not-procurable.
 
-Cluster sizes after the guards: 3,264 items linked to one other, 666 to two, 295 to
-three-to-five, 100 to six-to-twenty, and **none above twenty** — the signature of
-rules that are no longer collapsing unrelated items together.
+Cluster sizes after the guards: 3,264 items linked to one other, 666 to two, 295
+to three-to-five, 100 to six-to-twenty, and **none above twenty** — the
+signature of rules that have stopped collapsing unrelated items together.
 
-**One code is deliberately unused.** `CRIT_CD` has no entry in the catalogue's own
-dictionary. Its values are usable as a feature but cannot justify a rule, so no rule
-reads it.
+**One code is deliberately unused.** `CRIT_CD` has no entry in the catalogue's
+own dictionary. Its values are usable as a feature but cannot justify a rule, so
+no rule reads it.
 
 ---
 
@@ -125,13 +133,15 @@ reads it.
 ```
 request text
      |
-   parse  ──── catalogue-oracle span matching; model fallback only if no span resolves
+   parse  ──── catalogue span matching; model fallback only if no span resolves
      |
   resolve  ─── reference codes decide: resolved / multiple / historical / ambiguous
      |
      ├── multiple ──> disambiguate ── tier 0: deterministic attribute match
-     |                              ── tier 1: language model comparison
-     |                              ── tier 2: interrupt(), a human decides
+     |                   |          ── tier 1: language model comparison
+     |                   └──────────── neither commits
+     |                                      |
+     |                              human_choice ── interrupt(), a person decides
      |
    enrich  ──── supersession walk, equivalents, stock (simulated)
      |
@@ -141,34 +151,40 @@ request text
      └── pass ──> compose answer
 ```
 
-Built as a LangGraph `StateGraph` with typed state, conditional edges, and
-`InMemorySaver` checkpointing. The human pause is a real `interrupt()` — the graph
-suspends, the decision is surfaced with all candidates and their recorded
+A LangGraph `StateGraph` with typed state, conditional routers and
+`InMemorySaver` checkpointing. The human pause is a real `interrupt()` — the
+graph suspends, the decision is surfaced with every candidate and its recorded
 attributes, and `Command(resume=...)` continues the same run.
 
-Catalogue access is an MCP server exposing six read-only tools: `resolve_part_number`,
-`get_part`, `find_equivalents`, `walk_supersession`, `check_stock`, `search_parts`.
-Read-only is enforced at the connection, not by convention.
+Catalogue access is an MCP server exposing six read-only tools:
+`resolve_part_number`, `get_part`, `find_equivalents`, `walk_supersession`,
+`check_stock`, `search_parts`. Read-only is enforced at the connection, not by
+convention.
 
-### Why deterministic-first
+**The pause has its own node, and that is not cosmetic.** `interrupt()` replays
+its whole node on resume. With the pause inside `disambiguate`, every escalated
+case re-ran its extraction and comparison calls and paid for them twice.
 
-Three tiers, cheapest first. The deterministic tier matches recorded attribute
-values against the request text — order-insensitive, two-token minimum — and costs
-no model call. Measured over 65 decisions it resolved correctly in all but three
-cases: **5% error, reproduced across two independent runs.**
+### Three guards in front of the model
 
-The model tier is called only when no rule fires. The human tier is reached only
-when neither rule nor model commits.
+Each closes a way the model tier was observed to commit on evidence it did not
+have. They run in increasing order of cost.
 
-Consequence, measured on the 55-case harness: **0.0 model calls per request** across
-the evaluation set. The model is a residue handler, not the engine.
+1. **Before extraction** — if the request says nothing beyond the part number,
+   there is nothing to extract and no question worth asking.
+2. **After extraction** — a value must appear in the request *and* carry
+   specification content. Grounding alone passed the part number itself as
+   though it were a specification.
+3. **Before comparison** — if every candidate records identical attributes, no
+   description can separate them, so a person decides.
 
 ---
 
 ## Evaluation
 
-`scripts/eval_harness.py` — 55 cases across 11 populations, with expectations
-derived from the catalogue rather than written by hand:
+### Terminal correctness — 55 cases, 11 populations
+
+Expectations derived from the catalogue rather than hand-written.
 
 | Dimension | Result |
 |---|---|
@@ -183,9 +199,72 @@ Populations: fabricated numbers, specification numbers, clean resolution,
 supersession in and out of scope, branching supersession, ambiguous numbers,
 duplicates, not-procurable items, items with no attributes, and prose requests.
 
-### What the evaluation found
+**This suite is deterministic and resolves every case without a model call.**
+That is a property of the case set, not a claim about the model: these are cases
+rules and escalation can settle. The model tier is measured separately, below,
+because a model in the control path makes a suite non-reproducible.
 
-The harness exists to find bugs, and it found four that code review had not.
+### Deterministic tier — 65 decisions
+
+62 correct, 3 wrong: **5% error, reproduced across two independent runs**, on
+requests paraphrased so the matcher has to survive wording it has not seen.
+
+### Model tier, vocabulary gap — 20 cases, two runs
+
+Cases where the requester's wording shares **no substantive token** with the
+catalogue's recorded value, so string matching scores zero by construction. The
+test validates that premise twice: it discards any case whose paraphrase leaks a
+token, and runs the deterministic matcher against the live candidates to discard
+any case tier 0 could have won. Zero of 20 were discarded.
+
+| Run | Committed | Correct | Wrong | Escalated |
+|---|---|---|---|---|
+| 1 | 5 | 5 | 0 | 15 |
+| 2 | 7 | 7 | 0 | 13 |
+
+The commit rate is **not reproducible** — the extraction model ignores the
+temperature setting, so extraction samples. The wrong-commit rate was **zero in
+both runs**. The model committed on tight trade-name equivalences in both runs
+(nitrile/NBR, fluoroelastomer/FPM, stainless/corrosion-resisting) and varied
+only on the loosest paraphrase in the set.
+
+### Three-arm benchmark — does the tiering earn its place?
+
+The same 20 vocabulary-gap cases through three configurations of the same
+system. `model_first` is named carefully: identity still comes from SQL in every
+arm, because no configuration lets a model decide identity.
+
+| Arm | Correct | Wrong | Escalated | Tools/req | Model calls/req | Seconds/req |
+|---|---|---|---|---|---|---|
+| rules_only | 0 | 0 | 20 | 9.8 | 0.00 | 0.54 |
+| hybrid | 7 | 0 | 13 | 9.8 | 2.00 | 5.84 |
+| model_first | 8 | 0 | 12 | 8.8 | 3.00 | 6.63 |
+
+**Hybrid matches model-first on correctness within measurement noise, at
+two-thirds the model calls and 12% less latency.** The one-case difference is
+the same loose paraphrase that flipped between the two vocabulary runs; observed
+run-to-run variance on identical config is ±2 cases.
+
+Two precisions:
+
+On this case set the call saving is the **parse** tier, not the disambiguation
+tier — tier 0 of disambiguation cannot fire when the synonyms are built to
+defeat it. The disambiguation tier's saving appears in the 55-case suite at 0.0
+calls per request. Together the two measurements bracket it: **cost runs from
+0.0 to 2.0 model calls per request depending entirely on case mix.**
+
+Latency is the less obvious argument. Rules-only answers in **0.54 seconds**
+against hybrid's 5.84 — roughly eleven times — which is an argument for
+rules-first that has nothing to do with cost.
+
+Across every model-tier measurement recorded here the model committed **27 times
+and was correct 27 times**. No confidently-wrong part number has been observed.
+
+---
+
+## What the evaluation found
+
+The harness exists to find bugs, and it found five that code review had not.
 
 1. **Supersession was modelled as a chain when the catalogue records a branching
    set.** Items carry up to ten replacements with identical dates. The walker was
@@ -194,78 +273,101 @@ The harness exists to find bugs, and it found four that code review had not.
    otherwise returns a branch with every option and stops.
 
 2. **The resolver and the edge builder used different identity rules.** The tool
-   judged on RNVC alone while the builder also required an approved RNCC. The same
-   part number could be identifying in one layer and not the other.
+   judged on RNVC alone while the builder also required an approved RNCC. The
+   same number could be identifying in one layer and not the other.
 
-3. **Reference rows were counted instead of distinct items.** Two CAGE references to
-   one item read as two items, which interrupted a human to disambiguate an item
-   from itself.
+3. **Reference rows were counted instead of distinct items.** Two CAGE
+   references to one item read as two items, which interrupted a human to
+   disambiguate an item from itself.
 
 4. **Out-of-scope was conflated with not-found.** A default of `False` on
    `procurable` became a confident false claim about an item the system had never
-   indexed. The two are now distinct statuses, and an out-of-scope item is named
-   with its item name and class rather than denied.
+   indexed.
 
-A fifth was found in the model tier: **the model fabricated five attributes from a
-request that stated none**, which diverted control flow away from a human pause.
-Fixed with an explicit prompt constraint plus a grounding check that drops any
-value not present in the source text.
+5. **The model fabricated five attributes from a request stating none**, which
+   diverted control flow away from a human pause — and later returned the part
+   number itself as a specification, which the grounding check passed because the
+   number does appear in the request. Both are now caught by the guards above.
 
-### A measurement that was wrong
+### Two measurements that were wrong
 
-An earlier run of the attribute-discrimination test reported 97% accuracy on the
-deterministic tier. That figure was an artifact and is retracted.
+**A 97% figure, retracted.** An earlier attribute-discrimination test pasted the
+catalogue's recorded value **verbatim** into the request, so the matcher was
+finding a string the test itself had inserted. Fixed by paraphrasing. The real
+figure is the 5% error above. A conclusion drawn from that run — that the model
+was the weakest component — is retracted with it, because the comparison was
+against a matcher measured on rigged inputs.
 
-The test constructed each request by pasting the catalogue's recorded attribute
-value **verbatim** into the request text. The matcher was therefore finding a string
-the test itself had inserted. Fixed by paraphrasing — reversing token order — so the
-matcher has to survive wording it has not seen. The real figure is the 5% error
-above.
+**A green test run that meant nothing.** A failing case passed on re-run with no
+code change between them. Putting a model in the control path made the suite
+non-deterministic: a green run became weaker evidence than a red one. The guards
+are what actually fixed it; pinning temperature did not, because the extraction
+model ignores the setting.
 
-A conclusion drawn from that run — that the language model was the weakest
-component — is retracted with it, because the comparison was against a matcher
-measured on rigged inputs.
-
-This is recorded rather than deleted because the error is the most instructive thing
-in the repository.
+Both are recorded rather than deleted. They are the most instructive things in
+the repository.
 
 ---
 
 ## Known limitations
 
-- **The operational layer is simulated.** Plants, inventory, and on-hand quantities
-  are generated. Labelled throughout, but not real.
-- **Three Federal Supply Classes of 643.** The rules are general; the index is not.
+- **The operational layer is simulated.** Plants, inventory and on-hand
+  quantities are generated. Labelled throughout, but not real. No claim about
+  time saved, cost saved or stockouts avoided is made, because none can be
+  measured here.
+- **No baseline.** How long a planner currently takes, and how often they quote
+  a dead number, are both unmeasured. Any ROI figure would be invented.
+- **Three Federal Supply Classes of 643.** The rules are general; the index is
+  not.
 - **`CRIT_CD` is undecoded** and therefore unused.
-- **52.8% of the catalogue has no approved item name.** The system says so rather
-  than guessing a name.
+- **52.8% of the catalogue has no approved item name.** The system says so
+  rather than guessing.
 - **Cross-CAGE equivalence is stated as possible, not certain.** Only same-CAGE
   pairs are asserted as fact.
-- **The deterministic tier requires a two-token attribute match**, so single-word
-  attribute values always fall through to the model or a human.
-- **Model-tier accuracy is not yet measured at scale.** Free-tier quota limits made
-  repeated hundred-case runs impractical; the tier is exercised and proven to
-  function, but its error rate is not established.
+- **The deterministic tier requires a two-token attribute match**, so
+  single-word values always fall through to the model or a person.
+- **Model-tier commit rate is not reproducible** (see above). The wrong-commit
+  rate has been zero in every run, over 27 commits.
+- **Not deployed.** It runs in a container or a local venv, not as a service.
 
 ---
 
 ## Running it
 
+With Docker, which needs only the raw extract on disk:
+
+```bash
+docker compose build
+docker compose run --rm mro python scripts/build_subset.py        # load the indexed classes
+docker compose run --rm mro python scripts/build_master_full.py   # index over all items
+docker compose run --rm mro python scripts/build_edges.py         # derive identity edges
+docker compose run --rm mro python scripts/build_sim_layer.py     # simulated operational layer
+docker compose run --rm mro python scripts/eval_harness.py        # 55-case evaluation
+```
+
+Without Docker:
+
 ```bash
 python -m venv .venv && .venv\Scripts\activate       # Python 3.12
 pip install -r requirements.txt
-
-python scripts/build_subset.py                       # load the indexed classes
-python scripts/build_master_full.py                  # three-column index over all items
-python scripts/build_edges.py                        # derive identity edges
-python scripts/build_sim_layer.py                    # generate the simulated operational layer
-
-python scripts/eval_harness.py                       # 55-case evaluation
-python scripts/test_attribute_cases.py               # deterministic-tier measurement
+python scripts/build_subset.py
+python scripts/build_master_full.py
+python scripts/build_edges.py
+python scripts/build_sim_layer.py
+python scripts/eval_harness.py
 ```
 
-A `GOOGLE_API_KEY` enables the model tier. Without one the system still runs: it
-escalates to a human wherever a model would have been called.
+Model-tier measurements need a `GOOGLE_API_KEY`:
+
+```bash
+python scripts/test_vocabulary_gap.py --discover      # no API calls; lists catalogue values
+python scripts/test_vocabulary_gap.py                 # ~40 calls
+python scripts/benchmark_arms.py                      # ~100 calls
+```
+
+Without a key the system still runs: it escalates to a person wherever a model
+would have been called. That is the designed failure mode, and the 55-case suite
+passes in it.
 
 ---
 
