@@ -6,19 +6,23 @@ Cases are constructed from the catalogue rather than invented. A case exists
 where a part number identifies two or more items AND those items record
 different values for the same attribute.
 
-IMPORTANT - the recorded value is PARAPHRASED before being placed in the
-request. An earlier version pasted it verbatim, which meant the deterministic
-matcher was searching for a string the test itself inserted. That measured
-string retrieval, not resolution, and inflated its apparent accuracy.
-Single-word values cannot be paraphrased and are reported separately so they
-are not counted as clean wins.
+The recorded value is PARAPHRASED before being placed in the request. An
+earlier version pasted it verbatim, which meant the deterministic matcher was
+searching for a string the test itself inserted - that measured string
+retrieval, not resolution, and inflated its apparent accuracy from 5% error to
+an illusory 3%. Single-word values cannot be paraphrased and are reported
+separately so they are not counted as clean wins.
 
 Scoring reads disambiguation_choice, not current_niin: enrichment may walk a
-supersession chain after the choice is made, and the decision should be
-judged on its own terms.
+supersession chain after the choice is made, and the decision should be judged
+on its own terms.
+
+A transient provider failure costs one case rather than the whole run, and is
+reported in its own bucket so the correct/paused/wrong rates stay honest.
 """
 
 import sys                                              # to import the graph module
+import time                                             # pacing between cases, and backoff after an API error
 sys.path.insert(0, "scripts")                           # same path convention as the other scripts
 
 import duckdb                                           # cases are derived from recorded characteristics
@@ -28,8 +32,11 @@ from resolver_graph import build_graph                   # the compiled state ma
 app = build_graph()                                     # compile once, reuse across cases
 con = duckdb.connect("data/mro.duckdb", read_only=True) # read_only: the driver never writes
 
-N_CASES = 40                                            # free-tier quota is 500 calls/day; this leaves headroom
+N_CASES = 40                                           # enough for the per-tier counts to mean something
 
+# Attributes a requester might plausibly state, and that the extraction prompt
+# is written to pull out. Keeping these two lists aligned matters: a case built
+# on an attribute the prompt never asks about tests nothing.
 USABLE_ATTRS = ("MATERIAL", "CONNECTION TYPE", "VALVE OPERATION METHOD",
                 "MEDIA FOR WHICH DESIGNED", "BORE SHAPE", "LOAD DIRECTION",
                 "STYLE DESIGNATOR", "THREAD SERIES DESIGNATOR")
@@ -48,8 +55,27 @@ def paraphrase(value: str):
     """
     words = value.lower().split()                       # FLIS values are space-separated composites
     if len(words) < 2:                                  # nothing to reorder
-        return words[0] if words else "", False         # unavoidable verbatim match, flagged as such
+        return (words[0] if words else ""), False       # unavoidable verbatim match, flagged as such
     return " ".join(reversed(words)), True              # "BODY  STEEL" becomes "steel body"
+
+
+def tier_of(trace):
+    """Read the resolution mechanism back off the trace.
+
+    Correctness alone cannot tell you whether a tier is safe; correctness per
+    tier can. A tier with a non-zero error rate is converting pauses into
+    confident mistakes, which is worse than not having the tier.
+    """
+    for step in trace:                                  # scan the recorded control flow
+        if "-> not_found" in step or "-> specification_number" in step:
+            return "lookup_failed"                      # never reached disambiguate
+        if "resolved deterministically by" in step:
+            return "tier0_value"                        # a recorded value's tokens were all present in the request
+        if "model selected" in step:
+            return "tier2_model"                        # the model committed to a choice
+        if "human chose" in step:
+            return "escalated"                          # deferred to a person
+    return "unknown"                                    # no disambiguate step ran at all
 
 
 cases = con.execute(f"""
@@ -79,7 +105,7 @@ cases = con.execute(f"""
     FROM attrs a
     JOIN discriminating d ON a.pn_norm = d.pn_norm AND a.stmt = d.stmt
     QUALIFY row_number() OVER (PARTITION BY a.pn_norm ORDER BY hash(a.NIIN)) = 1   -- one case per part number
-    ORDER BY hash(a.pn_norm)
+    ORDER BY hash(a.pn_norm)                            -- deterministic, so runs are comparable
     LIMIT {N_CASES}
 """).fetchall()                                         # each row is a fully grounded test case
 
@@ -89,24 +115,10 @@ if not cases:                                           # the data may not suppo
 
 print(f"{len(cases)} attribute-discriminating cases\n")  # how many the data yielded
 
-right = paused = wrong = 0                              # overall tallies
+right = paused = wrong = errored = 0                    # overall tallies; errored is excluded from the rates
 by_tier = {}                                            # tier name -> {correct, wrong, paused}
 verbatim_cases = []                                     # single-word values, which could not be paraphrased
 failures = []                                           # full detail on wrong cases, printed at the end
-
-
-def tier_of(trace):                                     # reads the resolution mechanism back off the trace
-    for step in trace:                                  # scan the recorded control flow
-        if "-> not_found" in step or "-> specification_number" in step:
-            return "lookup_failed"                      # never reached disambiguate
-        if "resolved deterministically by" in step:
-            return "tier0_value"                        # a recorded value was found in the request
-        if "model selected" in step:
-            return "tier2_model"                        # the model committed to a choice
-        if "human chose" in step:
-            return "escalated"                          # deferred to a person
-    return "unknown"                                    # no disambiguate step ran at all
-
 
 for i, (pn, target, stmt, val) in enumerate(cases, start=1):         # one run per case
     phrase, reworded = paraphrase(val)                  # paraphrased where possible
@@ -115,13 +127,23 @@ for i, (pn, target, stmt, val) in enumerate(cases, start=1):         # one run p
         verbatim_cases.append(i)                        # tracked so it is not counted as a clean win
 
     cfg = {"configurable": {"thread_id": f"attr-{i}"}}  # each run needs its own checkpoint thread
-    result = app.invoke({"raw_request": request, "trace": []}, config=cfg)
 
-    was_paused = "__interrupt__" in result              # did it decline to choose
-    if was_paused:                                      # resume so the run terminates
-        payload = result["__interrupt__"][0].value      # the question it asked
-        pick = payload["candidates"][0]["niin"] if payload["candidates"] else None
-        result = app.invoke(Command(resume=pick), config=cfg)
+    # A single transient API failure should cost one case, not the whole run.
+    # Recording it as its own outcome keeps the denominator honest: an errored
+    # case is neither a correct answer nor a conservative pause.
+    try:                                                # the graph may raise on a provider error
+        result = app.invoke({"raw_request": request, "trace": []}, config=cfg)
+        was_paused = "__interrupt__" in result          # did it decline to choose
+        if was_paused:                                  # resume so the run terminates
+            payload = result["__interrupt__"][0].value  # the question it asked
+            pick = payload["candidates"][0]["niin"] if payload["candidates"] else None
+            result = app.invoke(Command(resume=pick), config=cfg)
+    except Exception as exc:                            # provider outage, rate limit, or anything else
+        errored += 1                                    # counted separately from correct, paused and wrong
+        by_tier.setdefault("api_error", {"correct": 0, "wrong": 0, "paused": 0})
+        print(f"  {i:>3}. ERROR    {type(exc).__name__}")        # the exception class, not the full traceback
+        time.sleep(2)                                   # back off before attempting the next case
+        continue                                        # move on rather than aborting the suite
 
     chosen = result.get("disambiguation_choice")        # what settled the case
     trace = result.get("trace", [])                     # the control flow for this run
@@ -145,19 +167,22 @@ for i, (pn, target, stmt, val) in enumerate(cases, start=1):         # one run p
     print(f"  {i:>3}.{mark}{verdict:<8} {tier:<14} llm={result.get('llm_calls', 0)}  "
           f"{phrase[:26]:<26} -> {chosen}")
 
-n = len(cases)                                          # total cases run
+    time.sleep(0.3)                                     # light pacing, so a burst of calls does not trigger 503s
+
+n = len(cases)                                          # total cases attempted
 print()                                                 # spacing before the summary
 print("=" * 78)
 print(f"correct: {right}/{n} ({100*right/n:.0f}%)   "
       f"paused: {paused}/{n} ({100*paused/n:.0f}%)   "
-      f"wrong: {wrong}/{n} ({100*wrong/n:.0f}%)")
+      f"wrong: {wrong}/{n} ({100*wrong/n:.0f}%)   "
+      f"api errors: {errored}/{n}")                     # errors reported separately, not folded into the rates
 print("=" * 78)
 
 print("\nby resolution tier:")                          # the breakdown that decides whether a tier is safe
 print(f"{'tier':<16} {'correct':>8} {'wrong':>7} {'paused':>8} {'error rate':>12}")
 for t in sorted(by_tier):                               # one row per mechanism
-    c = by_tier[t]
-    decided = c["correct"] + c["wrong"]                 # cases where this tier committed
+    c = by_tier[t]                                      # its record across the run
+    decided = c["correct"] + c["wrong"]                 # cases where this tier committed to an answer
     rate = f"{100*c['wrong']/decided:.0f}%" if decided else "-"
     print(f"{t:<16} {c['correct']:>8} {c['wrong']:>7} {c['paused']:>8} {rate:>12}")
 
@@ -165,15 +190,19 @@ print(f"\n* {len(verbatim_cases)} of {n} cases had single-word values that could
 print("  paraphrased, so the recorded value appears verbatim in the request.")
 print("  Those are not a fair test of matching and should be discounted.")
 
+print("\nA tier with a non-zero error rate is converting pauses into confident")
+print("mistakes. That is strictly worse than not having the tier, because a")
+print("pause costs a person two minutes and a wrong pick ships the wrong part.")
+
 if failures:                                            # detail on every wrong case
     print("\n" + "=" * 78)
-    print(f"FAILURES ({len(failures)})")
+    print(f"FAILURES ({len(failures)})")                # how many, so the section is scannable
     print("=" * 78)
     for i, request, stmt, val, target, chosen, tier, trace in failures:
-        print(f"\ncase {i}  [{tier}]")
-        print(f"  request:   {request}")
-        print(f"  attribute: {stmt} = {val}")
-        print(f"  expected:  {target}")
-        print(f"  chose:     {chosen}")
-        for step in trace:
+        print(f"\ncase {i}  [{tier}]")                  # which case and which tier produced it
+        print(f"  request:   {request}")                # exactly what the graph received
+        print(f"  attribute: {stmt} = {val}")           # the attribute that should have settled it
+        print(f"  expected:  {target}")                 # ground truth
+        print(f"  chose:     {chosen}")                 # what it picked instead
+        for step in trace:                              # full control flow for diagnosis
             print(f"    - {step}")

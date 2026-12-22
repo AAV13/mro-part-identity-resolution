@@ -25,15 +25,28 @@ mcp = MCPServer("mro-catalog")                          # the server name client
 INDEXED_CLASSES = "4820, 3110, 5331"                    # stated in responses so the scope boundary is explicit to callers
 
 
-def q(sql, params=None):                                # one helper for every query, so connection handling lives in one place
-    con = duckdb.connect(DB_PATH, read_only=True)       # a fresh read-only connection per call keeps tools independent
-    try:                                                # ensure the connection closes even if the query raises
-        cur = con.execute(sql, params or [])            # parameterised throughout: no string interpolation of user input
-        cols = [d[0] for d in cur.description]          # column names, so rows can be returned as dicts
-        return [dict(zip(cols, row)) for row in cur.fetchall()]   # list of dicts is what the MCP layer serialises cleanly
-    finally:                                            # runs whether or not the query succeeded
-        con.close()                                     # release the file handle
+_CON = None                                             # module-level connection, opened once and reused
 
+
+def _conn():                                            # lazy singleton, so importing the module costs nothing
+    """Open the database once and keep it.
+
+    Opening a DuckDB connection against a multi-gigabyte file is not free, and
+    a single resolution makes dozens of queries - span matching alone tries up
+    to twelve. Reopening per query dominated runtime at roughly 30 seconds a
+    case. The connection is read-only and used sequentially, so sharing it is
+    safe here.
+    """
+    global _CON                                         # the cached connection
+    if _CON is None:                                    # first call in this process
+        _CON = duckdb.connect(DB_PATH, read_only=True)  # read_only: nothing here ever writes
+    return _CON                                         # every later call reuses it
+
+
+def q(sql, params=None):                                # one helper for every query
+    cur = _conn().execute(sql, params or [])            # parameterised throughout: no string interpolation
+    cols = [d[0] for d in cur.description]              # column names, so rows can be returned as dicts
+    return [dict(zip(cols, row)) for row in cur.fetchall()]   # list of dicts serialises cleanly
 
 def normalise(pn: str) -> str:                          # must mirror build_edges.py exactly, or lookups will silently miss
     return re.sub(r"[^A-Za-z0-9]", "", pn).upper()      # strip punctuation and spaces, then uppercase
