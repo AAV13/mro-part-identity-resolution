@@ -151,6 +151,52 @@ request text
      └── pass ──> compose answer
 ```
 
+OUTPUT:
+
+### One run, end to end
+
+The model tier is switched off for this transcript so it reproduces without an
+API key and without sampling variance. The pause shown is therefore the
+deterministic path: the reference codes identify two items, no recorded value
+appears in the request, and nothing is left to decide on. With the tier enabled
+the same case either reaches a commit or pauses with the model's own reason in
+place of the configuration note.
+
+```text
+$ python scripts/demo_interrupt.py
+
+REQUEST: line 3 is down, need part 077960199, please order
+
+--- RUN SUSPENDED ---
+QUESTION: Which item does this request refer to?
+REASON:   no deterministic match; model tier disabled by configuration
+CANDIDATES:
+  008851346  VALVE,ANGLE  (14 attributes recorded)
+      BONNET ATTACHMENT METHOD: THREADED
+      BONNET TYPE: INSIDE SCREW
+      CONNECTION TYPE: ALL ENDS  THREADED INTERNAL PIPE
+      FLOW CONTROL DEVICE: POPPET
+  015792485  VALVE,LIQUID OXYGEN DRAIN  (0 attributes recorded)
+
+--- PERSON ANSWERS: 008851346 ---
+
+ANSWER:
+  The number you quoted is superseded. Current item: NIIN 011789609 (no approved item name recorded) (after 1 replacement step).
+  Note: part number also appears against 015792485. A person selected this item from those candidates - confirm if your request is for a different assembly.
+  Note: no technical attributes are recorded against the replacement item (NIIN 011789609), so its specifications cannot be verified from the catalogue.
+
+TRACE:
+  parse_request: span match -> 077960199 (10 spans tested)
+  resolve_identity: 077960199 -> multiple_matches
+  disambiguate: no tier could commit (no deterministic match; model tier disabled by configuration)
+  human_choice: human chose 008851346
+  enrich: 008851346 -> 011789609 (1 hops, 0 equivalents, 0 on hand)
+  validate: 5/6 checks passed
+  compose_answer: built from state
+
+tool calls: 10   model calls: 0
+```
+
 A LangGraph `StateGraph` with typed state, conditional routers and
 `InMemorySaver` checkpointing. The human pause is a real `interrupt()` — the
 graph suspends, the decision is surfaced with every candidate and its recorded
